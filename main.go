@@ -50,14 +50,17 @@ install flags:
 install   container state (host key, authorized_keys, the Tern device keys
           from this machine's authorized_keys), the user unit
           tern-<container>.service, the Tern hosts entry and the pinned host
-          key, then Tern's own doctor. The session daemon is the service's:
-          it starts on the first connection and exits when idle.
-status    unit state, listener, host key, relay endpoint id, the daemon
-          socket and its sessions, and doctor. Records the endpoint id and
-          reconciles the hosts entry when it first reads them.
-authorize-devices adds the Tern device keys already paired with this machine
-          (the phone's included) to the container's authorized_keys, so a
-          phone can reach the container host by address or through the relay.
+          key, then Tern's own doctor. Authorized keys include the host's
+          id_*.pub and every Tern device key in ~/.ssh/authorized_keys, which
+          is what the app itself logs in with. The session daemon is the
+          service's: it starts on the first connection and exits when idle.
+status    unit state, listener, host key, authorized Tern device keys, relay
+          endpoint id, the daemon socket and its sessions, and doctor. Records
+          the endpoint id and reconciles the hosts entry when it first reads
+          them.
+authorize-devices adds Tern device keys paired after install (a new phone,
+          for example) to the container's authorized_keys, so it can reach
+          the container host by address or through the relay.
 uninstall stops and removes the unit and the hosts entry; --purge also
           deletes the container-side service state (not the daemon's own
           sessions).
@@ -173,13 +176,17 @@ var probeHostHome = sync.OnceValue(func() string {
 // hostHome is the invoking user's home on the host, also when this runs inside
 // a distrobox container. Not every process inside a container starts through
 // `distrobox enter` (a service or an agent can start without
-// DISTROBOX_HOST_HOME), so fall back to asking the host rather than writing
-// host-side state into the container home.
+// DISTROBOX_HOST_HOME), so read the host passwd file distrobox mounts; if that
+// is unavailable, ask the host rather than writing host-side state into the
+// container home.
 func hostHome() string {
 	if h := os.Getenv("DISTROBOX_HOST_HOME"); h != "" {
 		return h
 	}
-	if runningInDistrobox() {
+	if inDistrobox() {
+		if h, err := hostPasswdHome(); err == nil && h != "" {
+			return h
+		}
 		if h := probeHostHome(); h != "" {
 			return h
 		}
@@ -188,11 +195,36 @@ func hostHome() string {
 	return h
 }
 
+// hostPasswdHome reads the host user's home from the passwd distrobox mounts
+// at /run/host/etc/passwd. DISTROBOX_HOST_HOME is not set for every way a
+// command reaches a container (a Tern pane, a non-login shell), and using the
+// container home there writes the unit and hosts entry into the container.
+func hostPasswdHome() (string, error) {
+	b, err := os.ReadFile(hostPasswdPath)
+	if err != nil {
+		return "", err
+	}
+	uid := strconv.Itoa(os.Getuid())
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Split(line, ":")
+		if len(f) >= 7 && f[2] == uid {
+			return f[5], nil
+		}
+	}
+	return "", fmt.Errorf("uid %s not found in /run/host/etc/passwd", uid)
+}
+
 // checkHostHome fails when this process is in a container and the host home
-// could not be resolved: the unit, registry and hosts entries belong to the
-// host, never to the container home.
+// could not be resolved from the host: the unit, registry and hosts entries
+// belong to the host, never to the container home.
 func checkHostHome() error {
-	if !runningInDistrobox() || os.Getenv("DISTROBOX_HOST_HOME") != "" || probeHostHome() != "" {
+	if !inDistrobox() || os.Getenv("DISTROBOX_HOST_HOME") != "" {
+		return nil
+	}
+	if h, err := hostPasswdHome(); err == nil && h != "" {
+		return nil
+	}
+	if probeHostHome() != "" {
 		return nil
 	}
 	return errors.New("inside a distrobox container but the host home is unknown; set DISTROBOX_HOST_HOME")
@@ -205,10 +237,11 @@ func hostTernConfigDir() string {
 	}
 	// Inside the container XDG_CONFIG_HOME is the container's; Tern's config is
 	// still the host user's.
-	if !runningInDistrobox() {
-		if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-			return filepath.Join(d, "tern")
-		}
+	if os.Getenv("DISTROBOX_HOST_HOME") != "" || inDistrobox() {
+		return filepath.Join(hostHome(), ".config", "tern")
+	}
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "tern")
 	}
 	return filepath.Join(hostHome(), ".config", "tern")
 }
@@ -234,13 +267,25 @@ func runningInDistrobox() bool {
 	return err == nil
 }
 
+// inDistrobox is runningInDistrobox, replaceable by tests.
+var inDistrobox = runningInDistrobox
+
+var hostPasswdPath = "/run/host/etc/passwd"
+
 // hostCmd runs a command on the host: from inside a container it goes through
 // distrobox-host-exec, so the CLI works from the container shell too.
 func hostCmd(name string, args ...string) *exec.Cmd {
-	if runningInDistrobox() {
+	if inDistrobox() {
 		return exec.Command("distrobox-host-exec", append([]string{name}, args...)...)
 	}
 	return exec.Command(name, args...)
+}
+
+func hostCmdContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+	if inDistrobox() {
+		return exec.CommandContext(ctx, "distrobox-host-exec", append([]string{name}, args...)...)
+	}
+	return exec.CommandContext(ctx, name, args...)
 }
 
 // --- container exec -------------------------------------------------------
@@ -301,6 +346,12 @@ func ternOnHost(hostTern string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+func ternOnHostContext(ctx context.Context, hostTern string, args ...string) *exec.Cmd {
+	cmd := hostCmdContext(ctx, hostTern, args...)
+	cmd.Env = append(os.Environ(), "TERN_CONFIG_DIR="+hostTernConfigDir())
+	return cmd
+}
+
 // pubFile finds the client public key to authorize: the override, else the
 // first id_*.pub in the host user's ~/.ssh.
 func pubFile(override string) (string, error) {
@@ -314,6 +365,27 @@ func pubFile(override string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no id_*.pub in %s/.ssh; pass --key", hostHome())
+}
+
+// hostTernDeviceKeys returns the deduplicated Tern device keys in the host's
+// ~/.ssh/authorized_keys. Tern's app and paired phones authenticate with these,
+// not with the user's default id_*.pub, so install authorizes them too.
+func hostTernDeviceKeys() []string {
+	b, err := os.ReadFile(filepath.Join(hostHome(), ".ssh", "authorized_keys"))
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var keys []string
+	for _, line := range strings.Split(string(b), "\n") {
+		k, ok := parseKeyLine(line)
+		if !ok || !isTernDeviceKey(k) || seen[k.body] {
+			continue
+		}
+		seen[k.body] = true
+		keys = append(keys, k.line)
+	}
+	return keys
 }
 
 // --- systemd --------------------------------------------------------------
@@ -337,6 +409,9 @@ type unitData struct {
 }
 
 func renderUnit(tmplText string, d unitData) (string, error) {
+	// systemd expands backslash escapes in unit files. The pkill pattern is a
+	// regex, so double each backslash to hand pkill the regex unchanged.
+	d.StopPattern = strings.ReplaceAll(d.StopPattern, `\`, `\\`)
 	tmpl, err := template.New("unit").Parse(tmplText)
 	if err != nil {
 		return "", err
@@ -383,6 +458,17 @@ func isHostsEntry(line string) bool {
 	return trimmed != "" && !strings.HasPrefix(trimmed, "#")
 }
 
+func writeHosts(path string, lines []string) error {
+	content := strings.Join(lines, "\n")
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
 // upsertHost adds address\tname to Tern's hosts file, replacing an entry for
 // the same address. It reports whether the file changed.
 func upsertHost(path, address, name string) (bool, error) {
@@ -391,8 +477,11 @@ func upsertHost(path, address, name string) (bool, error) {
 		return false, err
 	}
 	lines := strings.Split(string(b), "\n")
+	if len(b) == 0 {
+		lines = nil
+	}
 	want := address + "\t" + name
-	changed, replaced := false, false
+	changed, replaced := len(b) > 0 && !strings.HasSuffix(string(b), "\n"), false
 	for i, line := range lines {
 		f := hostsFields(line)
 		if !isHostsEntry(line) || len(f) == 0 || f[0] != address {
@@ -412,10 +501,7 @@ func upsertHost(path, address, name string) (bool, error) {
 	if !changed {
 		return false, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, err
-	}
-	return true, os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+	return true, writeHosts(path, lines)
 }
 
 // removeHostsMatching drops every entry whose fields match and reports whether
@@ -441,7 +527,7 @@ func removeHostsMatching(path string, match func([]string) bool) (bool, error) {
 	if !removed {
 		return false, nil
 	}
-	return true, os.WriteFile(path, []byte(strings.Join(kept, "\n")), 0o644)
+	return true, writeHosts(path, kept)
 }
 
 // removeHost drops every entry for address and reports whether it removed one.
@@ -692,38 +778,61 @@ func cmdInstall(args []string) error {
 	fmt.Printf("tern       %s (host: %s)\n", c.Tern, c.HostTern)
 
 	// Container-side state: state dir, authorized client key, host key.
-	if err := dxRun(container, nil, io.Discard, "sh", "-c", `mkdir -p -m 700 "$1"`, "sh", c.StateDir); err != nil {
+	if err := dxRun(container, nil, io.Discard, "sh", "-c", `mkdir -p -m 700 "$1" && chmod 700 "$1"`, "sh", c.StateDir); err != nil {
 		return fmt.Errorf("mkdir %s in %s: %w", c.StateDir, container, err)
 	}
-	keyFile, err := pubFile(*o.keyPath)
-	if err != nil {
-		return err
-	}
-	pub, err := os.ReadFile(keyFile)
-	if err != nil {
-		return err
-	}
 	existingKeys, _ := dxText(container, "cat", c.Authorized)
-	clientKeys, err := authorizeKeys(container, c.Authorized, existingKeys, []string{string(pub)}, false)
-	if err != nil {
-		return err
-	}
-	if len(clientKeys) == 0 {
-		fmt.Printf("client key %s (already authorized)\n", keyFile)
-	} else {
-		fmt.Printf("client key %s (added)\n", keyFile)
-	}
-	// Phones and other Tern-paired devices log in as this user. Copy their
-	// keys too, so the container host works from them without a second command.
-	devicesFile := hostAuthorizedKeys()
-	if b, err := os.ReadFile(devicesFile); err == nil {
-		existingKeys, _ = dxText(container, "cat", c.Authorized)
-		devices, err := authorizeKeys(container, c.Authorized, existingKeys, []string{string(b)}, true)
+	var keyTexts []string
+	keyFile, keyErr := pubFile(*o.keyPath)
+	if keyErr == nil {
+		pub, err := os.ReadFile(keyFile)
 		if err != nil {
 			return err
 		}
-		if len(devices) > 0 {
-			fmt.Printf("devices    added %d Tern device key(s) from %s\n", len(devices), devicesFile)
+		keyTexts = append(keyTexts, string(pub))
+	} else if *o.keyPath != "" {
+		return keyErr
+	}
+	deviceKeys := hostTernDeviceKeys()
+	if len(deviceKeys) > 0 {
+		keyTexts = append(keyTexts, strings.Join(deviceKeys, "\n"))
+	}
+	if len(keyTexts) == 0 {
+		return keyErr
+	}
+	addedKeys := addDeviceKeys(existingKeys, keyTexts, false)
+	keyAdded, devAdded := 0, 0
+	for _, line := range addedKeys {
+		if k, ok := parseKeyLine(line); ok && isTernDeviceKey(k) {
+			devAdded++
+		} else {
+			keyAdded++
+		}
+	}
+	if keyErr == nil {
+		if keyAdded > 0 {
+			fmt.Printf("client key %s (added)\n", keyFile)
+		} else {
+			fmt.Printf("client key %s (already authorized)\n", keyFile)
+		}
+	} else {
+		fmt.Printf("client key none: %v\n", keyErr)
+	}
+	if len(deviceKeys) > 0 {
+		if devAdded > 0 {
+			fmt.Printf("devices    %d Tern device key(s) added\n", devAdded)
+		} else {
+			fmt.Printf("devices    Tern device keys already authorized\n")
+		}
+	}
+	if len(addedKeys) > 0 {
+		content := strings.TrimRight(existingKeys, "\n")
+		if content != "" {
+			content += "\n"
+		}
+		content += strings.Join(addedKeys, "\n") + "\n"
+		if err := dxRun(container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1" && chmod 600 "$1"`, "sh", c.Authorized); err != nil {
+			return fmt.Errorf("write %s: %w", c.Authorized, err)
 		}
 	}
 	out, err := dxText(container, c.Tern, "remote", "host-key", "--state-dir", c.StateDir)
@@ -840,11 +949,28 @@ func resolveContainerTern(container, override string) (string, error) {
 	return "", fmt.Errorf("no tern inside %q: %s is not executable there and `tern` is not on the container PATH; pass --tern", container, hostTern)
 }
 
+const (
+	doctorAttemptTimeout = 45 * time.Second
+	doctorTotalTimeout   = 3 * time.Minute
+)
+
 func runDoctor(c *config) error {
 	var last string
+	deadline := time.Now().Add(doctorTotalTimeout)
 	for range 20 {
-		out, err := ternOnHost(c.HostTern, "remote", "doctor", c.dialAddress()).CombinedOutput()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		timeout := min(doctorAttemptTimeout, remaining)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		out, err := ternOnHostContext(ctx, c.HostTern, "remote", "doctor", c.dialAddress()).CombinedOutput()
+		timedOut := ctx.Err() == context.DeadlineExceeded
+		cancel()
 		last = strings.TrimSpace(string(out))
+		if timedOut {
+			last = strings.TrimSpace(last + fmt.Sprintf("\n(timed out after %s)", timeout.Round(time.Second)))
+		}
 		if err == nil {
 			fmt.Printf("\ndoctor\n%s\n", last)
 			return nil
@@ -957,6 +1083,15 @@ func cmdStatus(args []string) error {
 			fmt.Printf("host key   %s\n", hk.Fingerprint)
 		}
 	}
+	if existing, err := dxText(c.Container, "cat", c.Authorized); err == nil {
+		if keys := hostTernDeviceKeys(); len(keys) > 0 {
+			missing := addDeviceKeys(existing, []string{strings.Join(keys, "\n")}, true)
+			fmt.Printf("devices    %d of %d Tern device key(s) authorized\n", len(keys)-len(missing), len(keys))
+			if len(missing) > 0 {
+				fmt.Printf("           run: tern-distrobox authorize-devices %s\n", c.Container)
+			}
+		}
+	}
 	if err := dx(c.Container, "test", "-S", c.socket()).Run(); err != nil {
 		fmt.Printf("daemon     idle (no socket; the service starts it when a window connects)\n")
 	} else {
@@ -970,7 +1105,11 @@ func cmdStatus(args []string) error {
 			}
 		}
 	}
-	out, doctorErr := ternOnHost(hostTern, "remote", "doctor", c.dialAddress()).CombinedOutput()
+	out, doctorErr := func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), doctorAttemptTimeout)
+		defer cancel()
+		return ternOnHostContext(ctx, hostTern, "remote", "doctor", c.dialAddress()).CombinedOutput()
+	}()
 	fmt.Printf("doctor\n%s\n", strings.TrimSpace(string(out)))
 	return doctorErr
 }
@@ -1046,7 +1185,7 @@ func authorizeKeys(container, path, existing string, texts []string, ternOnly bo
 		content += "\n"
 	}
 	content += strings.Join(lines, "\n") + "\n"
-	if err := dxRun(container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1"`, "sh", path); err != nil {
+	if err := dxRun(container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1" && chmod 600 "$1"`, "sh", path); err != nil {
 		return nil, fmt.Errorf("write %s: %w", path, err)
 	}
 	added := make([]authorizedKey, 0, len(lines))

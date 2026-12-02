@@ -21,12 +21,13 @@ the container to Tern; see [service-runtime](service-runtime.md) for the runtime
 The CLI works both on the host and inside the container. All *host* commands (`systemctl`,
 `journalctl`, `distrobox`, host `tern`) go through `hostCmd`, which wraps them in
 `distrobox-host-exec` when `/run/.containerenv` exists. Host paths are resolved with
-`hostHome()`: it honors `DISTROBOX_HOST_HOME`, and inside a container without it asks the
-host through `distrobox-host-exec sh -c 'printf %s "$HOME"'` (10 s timeout, result cached).
-`hostTernConfigDir()` uses `TERN_CONFIG_DIR`, then the host's `XDG_CONFIG_HOME` on the host,
-then `hostHome()/.config/tern`; inside a container the container's `XDG_CONFIG_HOME` is
-ignored. Commands that write host-side state call `checkHostHome()` after validating the
-name and fail with `inside a distrobox container but the host home is unknown; set
+`hostHome()`: it honors `DISTROBOX_HOST_HOME`; inside a container without it, reads the host
+user's home from `/run/host/etc/passwd`, then asks the host through `distrobox-host-exec sh
+-c 'printf %s "$HOME"'` (10 s timeout, result cached). `hostTernConfigDir()` uses
+`TERN_CONFIG_DIR`, then the host's `XDG_CONFIG_HOME` on the host, then
+`hostHome()/.config/tern`; inside a container the container's `XDG_CONFIG_HOME` is ignored.
+Commands that write host-side state call `checkHostHome()` after validating the name and
+fail with `inside a distrobox container but the host home is unknown; set
 DISTROBOX_HOST_HOME` rather than write into the container home.
 
 Container commands are wrapped as `distrobox enter -T -n <container> -- <cmd>` (`-T`
@@ -68,20 +69,22 @@ Pipeline (after the container name validates and `checkHostHome()` passes):
    (free), or it equals the previous install's port while that install's unit is active.
    Without `--port`: reuse the previous port when the unit is active or the port is free;
    otherwise `freePort` scans 8377..8576 and returns the first UDP port that binds.
-4. **Container state.** `mkdir -p -m 700 StateDir`; append the client key to `Authorized`
-   (mode 0600, add-only by key body). Then read the host's `~/.ssh/authorized_keys` and
-   append every Tern device key (`tern`, `tern-*`, `tern@*`, `tern *` comments; add-only).
+4. **Container state.** `mkdir -p -m 700 StateDir`; append the client key and every Tern
+   device key from the host's `~/.ssh/authorized_keys` (comments `tern`, `tern-*`, `tern@`,
+   `tern `) to `Authorized` (mode 0600, add-only by key body). The app logs in with its
+   paired key, so authorizing only `id_*.pub` lets doctor pass but refuses a Tern window.
+   A missing `id_*.pub` is not fatal when device keys exist (`client key none: ...`).
    Host key: `tern remote host-key --state-dir StateDir`, JSON `{"fingerprint": ...}`;
    required.
 5. **Unit.** Render `serveUnitTemplate` with container, listen address, container home,
    Tern path, state dir, authorized keys path, daemon socket and an `ExecStop` pattern that
    matches the serve's `--state-dir` (`^` + escaped tern path + `remote serve ...` + the
-   state dir). Write `~/.config/systemd/user/tern-<container>.service`,
-   `systemctl --user daemon-reload`, then verify systemd's
-   `show <unit> --property=FragmentPath --value` equals the written path; otherwise fail
-   with `unit <unit> resolves to "<path>", not "<path>"; refusing to manage another unit`.
-   `enable`, then unless `--no-start`: `stop`, `pkill -TERM -f` (inside the container) for
-   a serve left by an install with another address, and `start`.
+   state dir). Backslashes are doubled for systemd's unit-file parser. Write
+   `~/.config/systemd/user/tern-<container>.service`, `systemctl --user daemon-reload`,
+   then verify systemd's `show <unit> --property=FragmentPath --value` equals the written
+   path; otherwise fail with `unit <unit> resolves to "<path>", not "<path>"; refusing to
+   manage another unit`. `enable`, then unless `--no-start`: `stop`, `pkill -TERM -f`
+   (inside the container) for a serve left by an install with another address, and `start`.
 6. **Hosts entry.** When not `--no-start`, read the relay endpoint id from the service
    journal (`journalctl --user -u tern-<container> -n 400`, last match of
    `endpoint id <64 hex>` or `"endpoint_id":"<64 hex>"`, 20 tries x 500 ms). Reconcile
@@ -92,7 +95,8 @@ Pipeline (after the container name validates and `checkHostHome()` passes):
    file gets the best address available.
 7. **Persist + verify.** Write the registry (mode 0600). With `--no-start`, stop here.
    Otherwise print the relay address, `tern remote trust <address> <fingerprint>`, then
-   `tern remote doctor <address>` (20 tries x 500 ms). A doctor failure fails `install`.
+   `tern remote doctor <address>` (20 tries x 500 ms, 45 s per attempt and 3 min total, so a
+   hung doctor fails install instead of blocking it). A doctor failure fails `install`.
 
 `install` is idempotent. Existing authorized keys are preserved; the unit is regenerated;
 the hosts entry is replaced in place; the registry is overwritten. Changing `--port`,
@@ -121,17 +125,20 @@ Prints:
   socket/listen; the fix is `install`
 - `listen` - UDP address plus whether it binds right now (`udpTakenAt`)
 - `host key` - `tern remote host-key` fingerprint from container state
+- `devices` - how many of the host's Tern device keys are in the container's
+  `authorized_keys`, plus an `authorize-devices` hint when some are missing
 - `daemon` - `idle (no socket; the service starts it when a window connects)` when the
   container has no daemon socket, else the socket path followed by `tern ls` sessions run
   with `TERN_DAEMON_SOCKET=<socket>`
-- `doctor` - output of `tern remote doctor <dialAddress>`
+- `doctor` - output of `tern remote doctor <dialAddress>` (bounded at 45 s)
 
 Exits non-zero when doctor fails.
 
 ### `authorize-devices <container> [--key FILE]`
 
 Copies public keys into the container's `authorized_keys`, adding only bodies not already
-present.
+present. `install` already does this for the device keys paired at install time; run this
+after pairing a new device (a phone, another computer) so it may log in.
 
 - Default: read `~/.ssh/authorized_keys` on the host and keep only Tern device keys. Those
   are keys whose comment is `tern`, starts with `tern-`/`tern@`/`tern ` (Tern writes

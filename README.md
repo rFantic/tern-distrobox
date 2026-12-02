@@ -55,7 +55,7 @@ The built binary is gitignored; run the CLI from the project directory (or link 
 ```console
 $ ./tern-distrobox install trixie          # unit + keys + hosts entry + doctor
 $ ./tern-distrobox status trixie           # unit, listener, daemon, sessions, doctor
-$ ./tern-distrobox authorize-devices trixie   # add Tern-paired devices (e.g. a phone)
+$ ./tern-distrobox authorize-devices trixie   # add devices paired after install (e.g. a phone)
 $ ./tern-distrobox uninstall trixie        # stop/remove unit + hosts entry
 ```
 
@@ -67,7 +67,7 @@ listen     [::]:8377 (UDP)
 state      /home/nghianh/.config/tern
 tern       /home/nghianh/.local/bin/tern (host: /home/nghianh/.local/bin/tern)
 client key /home/nghianh/.ssh/id_ed25519.pub (added)
-devices    added 1 Tern device key(s) from /home/nghianh/.ssh/authorized_keys
+devices    2 Tern device key(s) added
 host key   SHA256:...
 unit       /home/nghianh/.config/systemd/user/tern-trixie.service
 service    tern-trixie.service restarted
@@ -84,7 +84,7 @@ doctor
 | `--port N` | first free UDP port from 8377 | UDP port for the container service |
 | `--listen A` | `[::]` | Listen address; `host:port` is accepted and the port part wins over `--port` when `--port` is unset |
 | `--user NAME` | container login user (`id -un`) | User shown in the host address and used for relay auth |
-| `--key PATH` | first of `~/.ssh/id_{ed25519,ecdsa,rsa}.pub` | Client public key to authorize in the container |
+| `--key PATH` | first of `~/.ssh/id_{ed25519,ecdsa,rsa}.pub` | Client public key to authorize in the container; Tern device keys from `~/.ssh/authorized_keys` are always added too |
 | `--tern PATH` | host Tern if executable inside, else container `PATH` | Tern binary the service runs |
 | `--no-start` | off | Write the unit and hosts entry, don't start the service (no endpoint id, no doctor) |
 
@@ -98,9 +98,9 @@ trust and doctor.
 
 | Command | Does |
 |---|---|
-| `install <container> [flags]` | Write container state (host key, authorized keys, Tern device keys), the user unit `tern-<container>.service`, the Tern hosts entry and pinned host key, reconcile the hosts entry by container name, then run `tern remote doctor`. |
-| `status <container>` | Unit state, listener, host key fingerprint, relay address, daemon socket and its sessions, doctor output. Re-reads and persists a missing relay endpoint, reconciles the hosts entry, and warns when the unit on disk differs from the registry. Exits non-zero if doctor fails. |
-| `authorize-devices <container> [--key FILE]` | Add device keys to the container's `authorized_keys` (additive). Default source is the host's `~/.ssh/authorized_keys`, limited to Tern-paired device keys; `--key FILE` copies every key in that file. |
+| `install <container> [flags]` | Write container state (host key, client key, Tern device keys), the user unit `tern-<container>.service`, the Tern hosts entry and pinned host key, reconcile the hosts entry by container name, then run `tern remote doctor`. |
+| `status <container>` | Unit state, listener, host key fingerprint, authorized Tern device keys, relay address, daemon socket and its sessions, doctor output. Re-reads and persists a missing relay endpoint, reconciles the hosts entry, and warns when the unit on disk differs from the registry. Exits non-zero if doctor fails. |
+| `authorize-devices <container> [--key FILE]` | Add device keys paired after install to the container's `authorized_keys` (additive). Default source is the host's `~/.ssh/authorized_keys`, limited to Tern-paired device keys; `--key FILE` copies every key in that file. |
 | `uninstall <container> [--purge]` | Disable and remove the unit (and the legacy `tern-<container>-daemon.service`), reload systemd, remove the hosts entries for the container (by address and by name) and the registry entry. `--purge` also deletes the container-side service state. |
 
 Set `TERN_CONFIG_DIR` to point at a non-default Tern config dir on the host.
@@ -112,9 +112,11 @@ Set `TERN_CONFIG_DIR` to point at a non-default Tern config dir on the host.
 2. Picks the UDP port: `--port` when free (or already this install's), else the previous
    port, else the first free port from 8377. Validates that it can bind.
 3. Creates `$HOME/.config/tern` (mode 0700) in the container, and **adds** the client key
-   plus every Tern device key already in the host's `~/.ssh/authorized_keys` to
-   `authorized_keys` (mode 0600) without dropping keys already there. Devices paired after
-   the install need `authorize-devices`.
+   plus every Tern device key in the host's `~/.ssh/authorized_keys` to `authorized_keys`
+   (mode 0600) without dropping keys already there. The device keys matter: Tern's app
+   authenticates as `tern-paired`, not with your `id_*.pub`, so a doctor pass alone does
+   not prove a window can log in. Devices paired after the install need
+   `authorize-devices`.
 4. Generates the host key with `tern remote host-key --state-dir ...` (the key persists).
 5. Writes and enables `tern-<container>.service`; starts/restarts it unless `--no-start`.
    After `daemon-reload` it checks systemd's `FragmentPath` for the unit and refuses to
@@ -129,7 +131,8 @@ Set `TERN_CONFIG_DIR` to point at a non-default Tern config dir on the host.
    `<user>@<endpoint-id>\t<container>` when the endpoint is known, else the loopback entry.
    `status` replaces the loopback address once the id appears.
 7. Saves the registry. Unless `--no-start`, pins the host key with `tern remote trust` and
-   runs `tern remote doctor` (20 attempts, 500 ms apart).
+   runs `tern remote doctor` (20 attempts, 500 ms apart, 45 s per attempt and 3 min total,
+   so a hung doctor fails instead of blocking install forever).
 
 ## State and files
 
@@ -168,10 +171,12 @@ after an older install or a manual edit); re-run `install`.
 inside a distrobox container but the host home is unknown; set DISTROBOX_HOST_HOME
 ```
 
-The command runs inside a container, `DISTROBOX_HOST_HOME` is unset, and
-`distrobox-host-exec sh -c 'printf %s "$HOME"'` failed or timed out (10 s). Host-side state
-(units, registry, hosts, keys) is deliberately not written into the container home. Run the
-command from a `distrobox enter` shell, or set `DISTROBOX_HOST_HOME` to the host home.
+The command runs inside a container, `DISTROBOX_HOST_HOME` is unset, and neither the host
+passwd file distrobox mounts (`/run/host/etc/passwd`) nor
+`distrobox-host-exec sh -c 'printf %s "$HOME"'` yielded a home (the probe has a 10 s
+timeout). Host-side state (units, registry, hosts, keys) is deliberately not written into
+the container home. Run the command from a `distrobox enter` shell, or set
+`DISTROBOX_HOST_HOME` to the host home.
 
 ### `install` refuses to manage another unit
 
@@ -197,12 +202,27 @@ first connection and exits when idle. Attach a Tern window and run `status` agai
 running port). Pick another port, or bind a specific address with
 `--listen 192.168.1.10 --port 8377`. The default `[::]` means every interface.
 
+### The Tern app is refused, but `doctor` passes
+
+The app logs in with the Tern key Tern paired with this machine (`tern-paired`), while
+`install`'s own doctor uses `~/.ssh/id_ed25519`. If the container's log says
+
+```text
+denied over relay: no offered key may log in; ... key ssh-ed25519 SHA256:...: not in
+<container $HOME>/.config/tern/authorized_keys
+```
+
+then the app's key is not authorized. A current `install` adds the host's Tern device keys
+automatically; for a container installed by an older build, run
+`./tern-distrobox authorize-devices <container>` and retry the connection. `status` reports
+`devices N of M Tern device key(s) authorized`.
+
 ### A phone cannot reach the container
 
-`install` copies Tern-paired device keys that are already in the host's
-`authorized_keys`; a device paired later needs `authorize-devices <container>`. Then add the
-host's relay address (`<user>@<endpoint-id>`, shown by `status`) on the phone. The phone
-connects through the relay, not the LAN address, unless it is on the same network.
+If the phone paired after install, run `authorize-devices <container>`; a fresh `install`
+already authorized the Tern-paired keys present at that time. Then add the host's relay
+address (`<user>@<endpoint-id>`, shown by `status`) on the phone. The phone connects through
+the relay, not the LAN address, unless it is on the same network.
 
 ### The window keeps reconnecting
 

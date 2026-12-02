@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -78,7 +79,7 @@ func TestRenderServeUnit(t *testing.T) {
 		"Description=Tern remote service for the distrobox \"trixie\" ([::]:8377)",
 		"StartLimitIntervalSec=0",
 		"distrobox enter -T -n trixie -- /usr/bin/env TERN_DAEMON_SOCKET=/run/user/1000/tern-trixie/daemon.sock /home/nghianh/.local/bin/tern remote serve --user --listen [::]:8377 --state-dir /home/nghianh/distrobox/trixie/.config/tern --authorized-keys /home/nghianh/distrobox/trixie/.config/tern/authorized_keys",
-		`ExecStop=-/usr/bin/distrobox enter -T -n trixie -- pkill -TERM -f "^/home/nghianh/\.local/bin/tern remote serve .*--state-dir /home/nghianh/distrobox/trixie/\.config/tern "`,
+		`ExecStop=-/usr/bin/distrobox enter -T -n trixie -- pkill -TERM -f "^/home/nghianh/\\.local/bin/tern remote serve .*--state-dir /home/nghianh/distrobox/trixie/\\.config/tern "`,
 		"Restart=always",
 		"WantedBy=default.target",
 	} {
@@ -156,6 +157,9 @@ func TestHosts(t *testing.T) {
 	if got := strings.Count(string(b), address); got != 1 {
 		t.Errorf("hosts has %d entries for %s, want 1:\n%s", got, address, b)
 	}
+	if !strings.HasSuffix(string(b), "\n") || strings.HasSuffix(string(b), "\n\n") {
+		t.Errorf("hosts file does not end with exactly one newline: %q", b)
+	}
 	if !strings.Contains(string(b), "nghianh@ompdev\tnghianh@ompdev\n") {
 		t.Errorf("upsert dropped an unrelated entry:\n%s", b)
 	}
@@ -169,6 +173,17 @@ func TestHosts(t *testing.T) {
 	}
 	if removed, err := removeHost(path, address); err != nil || removed {
 		t.Errorf("second removeHost = %v, %v; want false, nil", removed, err)
+	}
+	// A file without a final newline is rewritten once, even when the entry matches.
+	if err := os.WriteFile(path, []byte(address+"\ttrixie"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := upsertHost(path, address, "trixie"); err != nil || !changed {
+		t.Fatalf("upsert without trailing newline = %v, %v; want true, nil", changed, err)
+	}
+	b, _ = os.ReadFile(path)
+	if !strings.HasSuffix(string(b), "\n") {
+		t.Errorf("upsert did not normalize the trailing newline: %q", b)
 	}
 }
 
@@ -267,6 +282,32 @@ func TestAddDeviceKeys(t *testing.T) {
 	}
 }
 
+func TestHostTernDeviceKeys(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("DISTROBOX_HOST_HOME", home)
+	if keys := hostTernDeviceKeys(); len(keys) != 0 {
+		t.Fatalf("without authorized_keys: %v", keys)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "ssh-ed25519 AAAAnear near@nobara-pc\n" +
+		"ssh-ed25519 AAAApaired tern-paired 2026-11-19\n" +
+		"ssh-ed25519 AAAAphone tern@nghianh\n" +
+		"ssh-ed25519 AAAApaired tern-paired 2026-11-19\n" +
+		"ssh-ed25519 AAAAherdr herdr-mobile\n"
+	if err := os.WriteFile(filepath.Join(home, ".ssh", "authorized_keys"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := hostTernDeviceKeys()
+	if len(keys) != 2 {
+		t.Fatalf("hostTernDeviceKeys = %v; want the paired and tern@ keys once each", keys)
+	}
+	if !strings.Contains(keys[0], "tern-paired") || !strings.Contains(keys[1], "tern@") {
+		t.Errorf("hostTernDeviceKeys = %v", keys)
+	}
+}
+
 func TestEndpointPattern(t *testing.T) {
 	id := "70d21a3e71ed5a7ad32f3d99f7df6950b3630e1ff22f4ac7ae74a5e38fd5d025"
 	for _, line := range []string{
@@ -345,7 +386,27 @@ func TestPubFile(t *testing.T) {
 	}
 }
 
+func TestHostHomeFromHostPasswd(t *testing.T) {
+	oldIn, oldPath := inDistrobox, hostPasswdPath
+	inDistrobox = func() bool { return true }
+	hostPasswdPath = filepath.Join(t.TempDir(), "passwd")
+	t.Cleanup(func() {
+		inDistrobox, hostPasswdPath = oldIn, oldPath
+	})
+	t.Setenv("DISTROBOX_HOST_HOME", "")
+	line := fmt.Sprintf("near:x:%d:1001:near:/home/near:/bin/bash\n", os.Getuid())
+	if err := os.WriteFile(hostPasswdPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostHome(); got != "/home/near" {
+		t.Errorf("hostHome without DISTROBOX_HOST_HOME = %q, want /home/near", got)
+	}
+}
+
 func TestHostTernConfigDir(t *testing.T) {
+	old := inDistrobox
+	inDistrobox = func() bool { return false }
+	t.Cleanup(func() { inDistrobox = old })
 	t.Setenv("TERN_CONFIG_DIR", "/custom/tern")
 	if got := hostTernConfigDir(); got != "/custom/tern" {
 		t.Errorf("TERN_CONFIG_DIR: %q", got)
@@ -358,14 +419,21 @@ func TestHostTernConfigDir(t *testing.T) {
 		t.Errorf("distrobox host: %q", got)
 	}
 	t.Setenv("DISTROBOX_HOST_HOME", "")
-	if runningInDistrobox() {
-		// Inside a container, XDG_CONFIG_HOME points into the container home;
-		// the host Tern config is still the host user's.
-		if got, want := hostTernConfigDir(), filepath.Join(hostHome(), ".config", "tern"); got != want {
-			t.Errorf("inside distrobox: %q, want %q", got, want)
-		}
-	} else if got := hostTernConfigDir(); got != filepath.Join(home, "xdg", "tern") {
+	if got := hostTernConfigDir(); got != filepath.Join(home, "xdg", "tern") {
 		t.Errorf("xdg: %q", got)
+	}
+}
+
+func TestHostTernConfigDirInDistrobox(t *testing.T) {
+	old := inDistrobox
+	inDistrobox = func() bool { return true }
+	t.Cleanup(func() { inDistrobox = old })
+	home := t.TempDir()
+	t.Setenv("TERN_CONFIG_DIR", "")
+	t.Setenv("DISTROBOX_HOST_HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "/container/xdg")
+	if got := hostTernConfigDir(); got != filepath.Join(home, ".config", "tern") {
+		t.Errorf("distrobox host config: %q", got)
 	}
 }
 

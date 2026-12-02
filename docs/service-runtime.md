@@ -67,7 +67,7 @@ Properties that matter:
 
 - **User unit.** It lives under the invoking user's `~/.config/systemd/user/` and is
   enabled into `default.target`; `systemctl --user` controls it. `install` calls
-  `daemon-reload` before `enable`/`restart`.
+  `daemon-reload` before `enable` and the stop/start.
 - **`WorkingDirectory` is the container's home.** The serve process starts there, and panes
   inherit it, so Tern opens at the container home, not the host's.
 - **`TERN_DAEMON_SOCKET` is the isolation boundary.** See the next section.
@@ -76,9 +76,10 @@ Properties that matter:
   session daemon, so panes attached to the previous daemon are gone.
 - **`ExecStop` is a targeted `pkill`.** It matches the serve command for the unit's
   `--state-dir` (`^` + escaped tern path + `remote serve ...` + `--state-dir <stateDir> `),
-  not the distrobox wrapper's process name. Changing `--listen` therefore does not orphan
-  the serve: `install` stops the unit, then runs the same `pkill -TERM -f` inside the
-  container, then starts once.
+  not the distrobox wrapper's process name. `renderUnit` doubles backslashes so systemd's
+  unit parser hands `pkill` the single-escaped regex. Changing `--listen` therefore does
+  not orphan the serve: `install` stops the unit, then runs the same `pkill -TERM -f`
+  inside the container, then starts once.
 - **The unit must be the file systemd loaded.** After `daemon-reload`, `install` reads
   `systemctl --user show <unit> --property=FragmentPath --value` and refuses to continue
   when it differs from the generated path. This catches a host home resolved to the
@@ -180,9 +181,12 @@ Two directions, both in the container's `~/.config/tern/`:
 
 - **Client -> container:** `<stateDir>/authorized_keys`, passed to `tern remote serve
   --authorized-keys`. `install` adds the host user's public key (default: first existing
-  `id_*.pub`) and every Tern device key already in the host's `~/.ssh/authorized_keys`
-  (`tern`, `tern-*`, `tern@*`, `tern *` comments). It is add-only: keys added later by
-  `authorize-devices` survive a reinstall. Writes are `umask 077` and mode 0600.
+  `id_*.pub`) **and every Tern device key** in the host's `~/.ssh/authorized_keys`
+  (comments `tern`, `tern-*`, `tern@`, `tern `). Tern's app and a paired phone log in with
+  those device keys (`tern-paired` for the app), not with `id_*.pub`, so authorizing only
+  the default key runs a passing doctor that still cannot attach a window. The file is
+  add-only: keys added later by `authorize-devices` survive a reinstall. Writes are
+  `umask 077` and mode 0600.
 - **Container -> client:** the host key, generated once with
   `tern remote host-key --state-dir <stateDir>` and persisted in that state dir. Its
   fingerprint is printed by `install`/`status` and pinned by `tern remote trust`.
@@ -231,11 +235,12 @@ network namespace:
 |---|---|---|
 | Panes have host `$HOME`; resume lists host sessions; `ss -xp` shows attach to `tern/daemon.sock` | Unit lacks `TERN_DAEMON_SOCKET` (older install), points at the default path, or a stray unit is loaded from the container home | `systemctl --user show tern-<c> -p FragmentPath`; `grep ExecStart ~/.config/systemd/user/tern-<c>.service`; remove the stray unit and re-run `install` |
 | `install` fails: `unit ... resolves to "...", not "..."` | Systemd loaded a unit from another path (typically an older install that wrote into the container home) | Remove the stray unit (`~/.config/systemd/user/tern-<c>.service` inside the container), fix `DISTROBOX_HOST_HOME`, re-run `install` |
-| `install`/`status`: `host home is unknown; set DISTROBOX_HOST_HOME` | Inside a container, `DISTROBOX_HOST_HOME` unset, and `distrobox-host-exec` failed or timed out | Run from `distrobox enter`, or set `DISTROBOX_HOST_HOME`; host state is not written into the container home |
+| `install`/`status`: `host home is unknown; set DISTROBOX_HOST_HOME` | Inside a container, `DISTROBOX_HOST_HOME` unset, `/run/host/etc/passwd` has no entry for the uid, and `distrobox-host-exec` failed or timed out | Run from `distrobox enter`, or set `DISTROBOX_HOST_HOME`; host state is not written into the container home |
 | Window keeps reconnecting; journal repeats `remote client attached` | A service restart killed the daemon the window was on; the window retries against the new serve | Inspect `journalctl --user -u tern-<c> -n 100`; reconnect the window |
 | Hosts entry is `user@127.0.0.1:<port>` and Tern shows local sessions | Relay endpoint not read yet, so the fallback address was used | Run `status`: it re-reads the journal, persists the endpoint, and replaces the entry; re-run `install` if needed |
 | `doctor` fails after a reinstall | Host key changed (e.g. `--purge` deleted the state dir) and the client pinned the old one | `install` re-pins with `tern remote trust` |
 | Phone cannot authenticate | Phone's Tern-paired key is only in the host's `authorized_keys` | `authorize-devices <c>`, then add `user@<endpoint-id>` on the phone |
+| The app is denied over relay but `doctor` passes | Container `authorized_keys` lacks the app's `tern-paired` key; doctor used `id_*.pub` | `authorize-devices <c>` (current `install` does this automatically), then reconnect |
 | Explicit `--port` refused | Another process - often the host's 8376 service or a previous container unit - holds it | Pick another port; container services are independent UDP listeners |
 | `status`: `daemon idle (no socket...)` | No window attached; daemon not started or already idle-exited | Expected; attach a Tern window |
 | `status` fails: `not installed (no registry entry ...)` | Registry missing (fresh host, removed file, different host home) | `install <c>` again |
