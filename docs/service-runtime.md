@@ -5,8 +5,8 @@ tags: [systemd, daemon, relay, ssh, troubleshooting]
 scope: runtime
 source_files:
   - main.go
-analyzed_commit: 4679626a5cb4320b53f215ad389544e070110469
-analyzed_at: 2026-12-02T22:01:11Z
+analyzed_commit: e6ef7b14961fb413b3cfc7ff64f88fce159737cf
+analyzed_at: 2026-12-02T22:08:54Z
 status: current
 ---
 
