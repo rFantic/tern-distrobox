@@ -11,29 +11,33 @@ import (
 
 const testTern = "/home/nghianh/.local/bin/tern"
 
-func TestStopPattern(t *testing.T) {
-	serve := stopPattern(testTern, "remote", "serve", "--user", "--listen", "[::]:8377")
+func TestServeStopPattern(t *testing.T) {
+	state := "/home/nghianh/distrobox/trixie/.config/tern"
+	pattern := serveStopPattern(testTern, state)
 	cases := []struct {
 		name, cmdline string
 		want          bool
 	}{
-		{"our serve", "/home/nghianh/.local/bin/tern remote serve --user --listen [::]:8377 --state-dir /x", true},
-		{"host serve", "/home/nghianh/.local/bin/tern remote serve --user --listen [::]:8376", false},
-		{"host serve no listen", "/home/nghianh/.local/bin/tern remote serve --user", false},
-		{"daemon", "/home/nghianh/.local/bin/tern daemon --socket /run/user/1000/tern-trixie/daemon.sock", false},
+		{"current listen", testTern + " remote serve --user --listen [::]:8377 --state-dir " + state + " --authorized-keys /x", true},
+		{"old listen", testTern + " remote serve --user --listen 192.168.68.182:8377 --state-dir " + state + " --authorized-keys /x", true},
+		{"host serve", testTern + " remote serve --user --state-dir /home/nghianh/.config/tern ", false},
+		{"state dir prefix", testTern + " remote serve --user --state-dir " + state + "-other --authorized-keys /x", false},
+		{"no state dir", testTern + " remote serve --user --listen [::]:8377", false},
+		{"daemon", testTern + " daemon --socket /run/user/1000/tern-trixie/daemon.sock", false},
+		{"wrapper", "/bin/sh /usr/bin/distrobox enter -T -n trixie -- pkill -TERM -f \"" + pattern + "\"", false},
 	}
 	for _, c := range cases {
-		got, err := regexp.MatchString(serve, c.cmdline)
+		got, err := regexp.MatchString(pattern, c.cmdline)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		if got != c.want {
-			t.Errorf("%s: pattern %q matches %q = %v, want %v", c.name, serve, c.cmdline, got, c.want)
+			t.Errorf("%s: pattern %q matches %q = %v, want %v", c.name, pattern, c.cmdline, got, c.want)
 		}
 	}
 	// The pattern is a POSIX ERE, so Go's regexp reads it the same way pkill does.
-	if !strings.HasPrefix(serve, `^/home/nghianh/\.local/bin/tern`) {
-		t.Errorf("pattern is not anchored at tern: %q", serve)
+	if !strings.HasPrefix(pattern, `^/home/nghianh/\.local/bin/tern remote serve `) {
+		t.Errorf("pattern is not anchored at tern: %q", pattern)
 	}
 }
 
@@ -61,7 +65,7 @@ func testUnitData() unitData {
 		Tern: testTern, StateDir: "/home/nghianh/distrobox/trixie/.config/tern",
 		Authorized:   "/home/nghianh/distrobox/trixie/.config/tern/authorized_keys",
 		DaemonSocket: "/run/user/1000/tern-trixie/daemon.sock",
-		ServePattern: stopPattern(testTern, "remote", "serve", "--user", "--listen", "[::]:8377"),
+		StopPattern:  serveStopPattern(testTern, "/home/nghianh/distrobox/trixie/.config/tern"),
 	}
 }
 
@@ -74,7 +78,7 @@ func TestRenderServeUnit(t *testing.T) {
 		"Description=Tern remote service for the distrobox \"trixie\" ([::]:8377)",
 		"StartLimitIntervalSec=0",
 		"distrobox enter -T -n trixie -- /usr/bin/env TERN_DAEMON_SOCKET=/run/user/1000/tern-trixie/daemon.sock /home/nghianh/.local/bin/tern remote serve --user --listen [::]:8377 --state-dir /home/nghianh/distrobox/trixie/.config/tern --authorized-keys /home/nghianh/distrobox/trixie/.config/tern/authorized_keys",
-		`ExecStop=-/usr/bin/distrobox enter -T -n trixie -- pkill -TERM -f "^/home/nghianh/\.local/bin/tern remote serve --user --listen \[::\]:8377"`,
+		`ExecStop=-/usr/bin/distrobox enter -T -n trixie -- pkill -TERM -f "^/home/nghianh/\.local/bin/tern remote serve .*--state-dir /home/nghianh/distrobox/trixie/\.config/tern "`,
 		"Restart=always",
 		"WantedBy=default.target",
 	} {
@@ -84,6 +88,26 @@ func TestRenderServeUnit(t *testing.T) {
 	}
 	if strings.Contains(unit, "%t") {
 		t.Error("unit contains a percent-t systemd specifier; paths must be literal")
+	}
+}
+
+func TestUnitMatchesConfig(t *testing.T) {
+	unit, err := renderUnit(serveUnitTemplate, testUnitData())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &config{Port: 8377, Listen: "[::]", SocketDir: "/run/user/1000/tern-trixie"}
+	if !unitMatchesConfig(unit, c) {
+		t.Error("rendered unit does not match its own config")
+	}
+	other := *c
+	other.Port = 8378
+	if unitMatchesConfig(unit, &other) {
+		t.Error("unit matched a different port")
+	}
+	noSocket := strings.Replace(unit, "TERN_DAEMON_SOCKET=", "TERN_OTHER_SOCKET=", 1)
+	if unitMatchesConfig(noSocket, c) {
+		t.Error("unit without the per-container daemon socket matched")
 	}
 }
 
@@ -145,6 +169,46 @@ func TestHosts(t *testing.T) {
 	}
 	if removed, err := removeHost(path, address); err != nil || removed {
 		t.Errorf("second removeHost = %v, %v; want false, nil", removed, err)
+	}
+}
+
+func TestHostsReconcile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TERN_CONFIG_DIR", filepath.Join(home, "tern"))
+	path := filepath.Join(hostTernConfigDir(), "hosts")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initial := "nghianh@oldendpoint\ttrixie\nnear@nobara-pc\nnghianh@secondendpoint\ttrixie\n"
+	if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := removeStaleHosts(path, "trixie", "nghianh@newendpoint")
+	if err != nil || !removed {
+		t.Fatalf("removeStaleHosts = %v, %v; want true, nil", removed, err)
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Contains(string(b), "trixie") {
+		t.Errorf("stale trixie entries left:\n%s", b)
+	}
+	if !strings.Contains(string(b), "near@nobara-pc") {
+		t.Errorf("unrelated entry dropped:\n%s", b)
+	}
+	if changed, err := upsertHost(path, "nghianh@newendpoint", "trixie"); err != nil || !changed {
+		t.Fatalf("upsert = %v, %v", changed, err)
+	}
+	if removed, err := removeStaleHosts(path, "trixie", "nghianh@newendpoint"); err != nil || removed {
+		t.Errorf("removeStaleHosts removed the current entry: %v, %v", removed, err)
+	}
+	if removed, err := removeHostsNamed(path, "trixie"); err != nil || !removed {
+		t.Errorf("removeHostsNamed = %v, %v; want true, nil", removed, err)
+	}
+	b, _ = os.ReadFile(path)
+	if strings.Contains(string(b), "trixie") {
+		t.Errorf("removeHostsNamed left the entry:\n%s", b)
+	}
+	if !strings.Contains(string(b), "near@nobara-pc") {
+		t.Errorf("removeHostsNamed dropped an unrelated entry:\n%s", b)
 	}
 }
 
@@ -294,7 +358,13 @@ func TestHostTernConfigDir(t *testing.T) {
 		t.Errorf("distrobox host: %q", got)
 	}
 	t.Setenv("DISTROBOX_HOST_HOME", "")
-	if got := hostTernConfigDir(); got != filepath.Join(home, "xdg", "tern") {
+	if runningInDistrobox() {
+		// Inside a container, XDG_CONFIG_HOME points into the container home;
+		// the host Tern config is still the host user's.
+		if got, want := hostTernConfigDir(), filepath.Join(hostHome(), ".config", "tern"); got != want {
+			t.Errorf("inside distrobox: %q, want %q", got, want)
+		}
+	} else if got := hostTernConfigDir(); got != filepath.Join(home, "xdg", "tern") {
 		t.Errorf("xdg: %q", got)
 	}
 }

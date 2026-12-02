@@ -12,6 +12,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 )
@@ -45,12 +47,14 @@ install flags:
                tern if it is executable there, else the container's)
   --no-start   write the unit and register the host without starting it
 
-install   container state (host key, authorized_keys), the user unit
+install   container state (host key, authorized_keys, the Tern device keys
+          from this machine's authorized_keys), the user unit
           tern-<container>.service, the Tern hosts entry and the pinned host
           key, then Tern's own doctor. The session daemon is the service's:
           it starts on the first connection and exits when idle.
 status    unit state, listener, host key, relay endpoint id, the daemon
-          socket and its sessions, and doctor.
+          socket and its sessions, and doctor. Records the endpoint id and
+          reconciles the hosts entry when it first reads them.
 authorize-devices adds the Tern device keys already paired with this machine
           (the phone's included) to the container's authorized_keys, so a
           phone can reach the container host by address or through the relay.
@@ -74,7 +78,7 @@ StartLimitIntervalSec=0
 [Service]
 WorkingDirectory={{.Home}}
 ExecStart=/usr/bin/distrobox enter -T -n {{.Container}} -- {{if .DaemonSocket}}/usr/bin/env TERN_DAEMON_SOCKET={{.DaemonSocket}} {{end}}{{.Tern}} remote serve --user --listen {{.Address}} --state-dir {{.StateDir}} --authorized-keys {{.Authorized}}
-ExecStop=-/usr/bin/distrobox enter -T -n {{.Container}} -- pkill -TERM -f "{{.ServePattern}}"
+ExecStop=-/usr/bin/distrobox enter -T -n {{.Container}} -- pkill -TERM -f "{{.StopPattern}}"
 Restart=always
 RestartSec=5
 
@@ -154,14 +158,44 @@ func main() {
 
 // --- host paths -----------------------------------------------------------
 
+// probeHostHome asks the host for the invoking user's home. Cached: the probe
+// costs a distrobox-host-exec, and hostHome is called on nearly every path.
+var probeHostHome = sync.OnceValue(func() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "distrobox-host-exec", "sh", "-c", `printf %s "$HOME"`).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+})
+
 // hostHome is the invoking user's home on the host, also when this runs inside
-// a distrobox container.
+// a distrobox container. Not every process inside a container starts through
+// `distrobox enter` (a service or an agent can start without
+// DISTROBOX_HOST_HOME), so fall back to asking the host rather than writing
+// host-side state into the container home.
 func hostHome() string {
 	if h := os.Getenv("DISTROBOX_HOST_HOME"); h != "" {
 		return h
 	}
+	if runningInDistrobox() {
+		if h := probeHostHome(); h != "" {
+			return h
+		}
+	}
 	h, _ := os.UserHomeDir()
 	return h
+}
+
+// checkHostHome fails when this process is in a container and the host home
+// could not be resolved: the unit, registry and hosts entries belong to the
+// host, never to the container home.
+func checkHostHome() error {
+	if !runningInDistrobox() || os.Getenv("DISTROBOX_HOST_HOME") != "" || probeHostHome() != "" {
+		return nil
+	}
+	return errors.New("inside a distrobox container but the host home is unknown; set DISTROBOX_HOST_HOME")
 }
 
 // hostTernConfigDir is where Tern on the host keeps settings and hosts.
@@ -169,16 +203,20 @@ func hostTernConfigDir() string {
 	if d := os.Getenv("TERN_CONFIG_DIR"); d != "" {
 		return d
 	}
-	if os.Getenv("DISTROBOX_HOST_HOME") != "" {
-		return filepath.Join(hostHome(), ".config", "tern")
-	}
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-		return filepath.Join(d, "tern")
+	// Inside the container XDG_CONFIG_HOME is the container's; Tern's config is
+	// still the host user's.
+	if !runningInDistrobox() {
+		if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+			return filepath.Join(d, "tern")
+		}
 	}
 	return filepath.Join(hostHome(), ".config", "tern")
 }
 
 func registryDir() string { return filepath.Join(hostHome(), ".config", "tern-distrobox") }
+
+// hostAuthorizedKeys is where this machine's Tern pairs devices.
+func hostAuthorizedKeys() string { return filepath.Join(hostHome(), ".ssh", "authorized_keys") }
 
 func runtimeDir() string {
 	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
@@ -295,7 +333,7 @@ type unitData struct {
 	StateDir     string
 	Authorized   string
 	DaemonSocket string
-	ServePattern string
+	StopPattern  string
 }
 
 func renderUnit(tmplText string, d unitData) (string, error) {
@@ -321,15 +359,19 @@ func writeUnit(path, tmplText string, d unitData) error {
 	return os.WriteFile(path, []byte(text), 0o644)
 }
 
-// stopPattern anchors a pkill -f (POSIX ERE) pattern at the executable: the
-// host's own `tern remote serve` (no --listen, a different socket) and the
-// podman/distrobox wrappers around this one never match.
-func stopPattern(parts ...string) string {
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = regexp.QuoteMeta(p)
-	}
-	return "^" + strings.Join(out, " ")
+// serveStopPattern anchors a pkill -f (POSIX ERE) pattern at the executable and
+// matches on the state dir, not --listen: reconfiguring the address must still
+// stop the serve started with the old one. The host's own `tern remote serve`
+// (another state dir) and the podman/distrobox wrappers never match.
+func serveStopPattern(tern, stateDir string) string {
+	return "^" + regexp.QuoteMeta(tern) + " remote serve .*--state-dir " + regexp.QuoteMeta(stateDir) + " "
+}
+
+// unitMatchesConfig reports whether the unit text is what install generates
+// for c: its per-container daemon socket and current listen address.
+func unitMatchesConfig(text string, c *config) bool {
+	return strings.Contains(text, "TERN_DAEMON_SOCKET="+c.socket()) &&
+		strings.Contains(text, "--listen "+listenAddress(c.Listen, c.Port))
 }
 
 // --- hosts file -----------------------------------------------------------
@@ -376,8 +418,9 @@ func upsertHost(path, address, name string) (bool, error) {
 	return true, os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
 }
 
-// removeHost drops every entry for address and reports whether it removed one.
-func removeHost(path, address string) (bool, error) {
+// removeHostsMatching drops every entry whose fields match and reports whether
+// it removed one. Comments, blank lines and non-entries are preserved.
+func removeHostsMatching(path string, match func([]string) bool) (bool, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -389,7 +432,7 @@ func removeHost(path, address string) (bool, error) {
 	kept := lines[:0]
 	removed := false
 	for _, line := range lines {
-		if f := hostsFields(line); isHostsEntry(line) && len(f) > 0 && f[0] == address {
+		if f := hostsFields(line); isHostsEntry(line) && match(f) {
 			removed = true
 			continue
 		}
@@ -399,6 +442,23 @@ func removeHost(path, address string) (bool, error) {
 		return false, nil
 	}
 	return true, os.WriteFile(path, []byte(strings.Join(kept, "\n")), 0o644)
+}
+
+// removeHost drops every entry for address and reports whether it removed one.
+func removeHost(path, address string) (bool, error) {
+	return removeHostsMatching(path, func(f []string) bool { return len(f) > 0 && f[0] == address })
+}
+
+// removeHostsNamed drops every entry whose name (the tab-separated second
+// field) is name.
+func removeHostsNamed(path, name string) (bool, error) {
+	return removeHostsMatching(path, func(f []string) bool { return len(f) > 1 && f[1] == name })
+}
+
+// removeStaleHosts drops entries named name whose address is not keep, so a
+// container ends up with one host entry after its relay endpoint changes.
+func removeStaleHosts(path, name, keep string) (bool, error) {
+	return removeHostsMatching(path, func(f []string) bool { return len(f) > 1 && f[1] == name && f[0] != keep })
 }
 
 // --- ports ----------------------------------------------------------------
@@ -571,6 +631,9 @@ func cmdInstall(args []string) error {
 	if err := validateName(container); err != nil {
 		return err
 	}
+	if err := checkHostHome(); err != nil {
+		return err
+	}
 
 	prev, _ := loadConfig(container)
 	listenHost, listenPort := splitListen(*o.listen)
@@ -620,8 +683,8 @@ func cmdInstall(args []string) error {
 	data := unitData{
 		Container: c.Container, Address: address, Home: c.Home, Tern: c.Tern,
 		StateDir: c.StateDir, Authorized: c.Authorized, DaemonSocket: c.socket(),
+		StopPattern: serveStopPattern(c.Tern, c.StateDir),
 	}
-	data.ServePattern = stopPattern(c.Tern, "remote", "serve", "--user", "--listen", address)
 
 	fmt.Printf("container  %s: user %s, home %s\n", c.Container, c.User, c.Home)
 	fmt.Printf("listen     %s (UDP)\n", listenAddress(c.Listen, c.Port))
@@ -641,19 +704,27 @@ func cmdInstall(args []string) error {
 		return err
 	}
 	existingKeys, _ := dxText(container, "cat", c.Authorized)
-	addedKeys := addDeviceKeys(existingKeys, []string{string(pub)}, false)
-	if len(addedKeys) == 0 {
+	clientKeys, err := authorizeKeys(container, c.Authorized, existingKeys, []string{string(pub)}, false)
+	if err != nil {
+		return err
+	}
+	if len(clientKeys) == 0 {
 		fmt.Printf("client key %s (already authorized)\n", keyFile)
 	} else {
-		content := strings.TrimRight(existingKeys, "\n")
-		if content != "" {
-			content += "\n"
-		}
-		content += strings.Join(addedKeys, "\n") + "\n"
-		if err := dxRun(container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1"`, "sh", c.Authorized); err != nil {
-			return fmt.Errorf("write %s: %w", c.Authorized, err)
-		}
 		fmt.Printf("client key %s (added)\n", keyFile)
+	}
+	// Phones and other Tern-paired devices log in as this user. Copy their
+	// keys too, so the container host works from them without a second command.
+	devicesFile := hostAuthorizedKeys()
+	if b, err := os.ReadFile(devicesFile); err == nil {
+		existingKeys, _ = dxText(container, "cat", c.Authorized)
+		devices, err := authorizeKeys(container, c.Authorized, existingKeys, []string{string(b)}, true)
+		if err != nil {
+			return err
+		}
+		if len(devices) > 0 {
+			fmt.Printf("devices    added %d Tern device key(s) from %s\n", len(devices), devicesFile)
+		}
 	}
 	out, err := dxText(container, c.Tern, "remote", "host-key", "--state-dir", c.StateDir)
 	if err != nil {
@@ -676,14 +747,30 @@ func cmdInstall(args []string) error {
 		return fmt.Errorf("systemctl --user daemon-reload: %v: %s", err, out)
 	}
 	unit := filepath.Base(c.Unit)
+	// The unit must be the file systemd loaded. Writing it into the container
+	// home (a bad host home) must not silently manage an older host unit.
+	resolved, err := systemctlUser("show", unit, "--property=FragmentPath", "--value")
+	if err != nil {
+		return fmt.Errorf("systemctl --user show %s: %v: %s", unit, err, resolved)
+	}
+	if got := strings.TrimSpace(resolved); got != c.Unit {
+		return fmt.Errorf("unit %s resolves to %q, not %q; refusing to manage another unit", unit, got, c.Unit)
+	}
 	if out, err := systemctlUser("enable", unit); err != nil {
 		return fmt.Errorf("systemctl --user enable %s: %v: %s", unit, err, out)
 	}
 	if *o.noStart {
 		fmt.Println("service    not started (--no-start)")
 	} else {
-		if out, err := systemctlUser("restart", unit); err != nil {
-			return fmt.Errorf("systemctl --user restart %s: %v: %s", unit, err, out)
+		// Stop the loaded unit, then any serve left behind by an install with
+		// another --listen (it holds the old port and reads as a second host),
+		// then start once.
+		if out, err := systemctlUser("stop", unit); err != nil {
+			fmt.Fprintf(os.Stderr, "tern-distrobox: systemctl --user stop %s: %v: %s\n", unit, err, out)
+		}
+		_ = dx(container, "pkill", "-TERM", "-f", serveStopPattern(c.Tern, c.StateDir)).Run()
+		if out, err := systemctlUser("start", unit); err != nil {
+			return fmt.Errorf("systemctl --user start %s: %v: %s", unit, err, out)
 		}
 		fmt.Printf("service    %s restarted\n", unit)
 	}
@@ -701,6 +788,11 @@ func cmdInstall(args []string) error {
 		} else if removed {
 			fmt.Printf("hosts      dropped %s (a loopback remote host reads as this machine)\n", c.address())
 		}
+	}
+	// One entry per container name: drop whatever a previous install wrote,
+	// including a relay address made with an older host key.
+	if _, err := removeStaleHosts(hostsFile, c.Container, entry); err != nil {
+		return fmt.Errorf("update %s: %w", hostsFile, err)
 	}
 	if changed, err := upsertHost(hostsFile, entry, c.Container); err != nil {
 		return fmt.Errorf("update %s: %w", hostsFile, err)
@@ -786,7 +878,7 @@ func serveEndpoint(c *config) string {
 }
 
 func waitEndpoint(c *config) string {
-	for range 10 {
+	for range 20 {
 		if id := serveEndpoint(c); id != "" {
 			return id
 		}
@@ -803,6 +895,12 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateName(container); err != nil {
+		return err
+	}
+	if err := checkHostHome(); err != nil {
+		return err
+	}
 	c, err := loadConfig(container)
 	if err != nil {
 		return err
@@ -814,13 +912,37 @@ func cmdStatus(args []string) error {
 	fmt.Printf("container  %s: user %s, home %s\n", c.Container, c.User, c.Home)
 	fmt.Printf("address    %s\n", c.address())
 	if c.Endpoint == "" {
-		c.Endpoint = waitEndpoint(c)
+		if id := waitEndpoint(c); id != "" {
+			c.Endpoint = id
+			if err := saveConfig(c); err != nil {
+				fmt.Fprintf(os.Stderr, "tern-distrobox: save registry: %v\n", err)
+			}
+		}
 	}
 	if a := c.relayAddress(); a != "" {
 		fmt.Printf("relay      %s (through https://my.omp.sh/)\n", a)
+		// Keep the hosts file matching the registry: install may have left the
+		// loopback fallback, or an endpoint change left an older line.
+		hostsFile := filepath.Join(hostTernConfigDir(), "hosts")
+		removed, err := removeStaleHosts(hostsFile, c.Container, a)
+		if err == nil {
+			changed, upsertErr := upsertHost(hostsFile, a, c.Container)
+			err = upsertErr
+			if err == nil && (removed || changed) {
+				fmt.Printf("hosts      %s: %s -> %s\n", hostsFile, a, c.Container)
+			}
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tern-distrobox: update %s: %v\n", hostsFile, err)
+		}
 	}
 	state, _ := systemctlUser("is-active", filepath.Base(c.Unit))
 	fmt.Printf("unit       %-28s %s\n", filepath.Base(c.Unit), state)
+	if text, err := os.ReadFile(c.Unit); err != nil {
+		fmt.Printf("config     unit file: %v; run: tern-distrobox install %s\n", err, c.Container)
+	} else if !unitMatchesConfig(string(text), c) {
+		fmt.Printf("config     unit does not match this install (daemon socket or listen); run: tern-distrobox install %s\n", c.Container)
+	}
 	address := listenAddress(c.Listen, c.Port)
 	if udpTakenAt(c.Listen, c.Port) {
 		fmt.Printf("listen     %s (UDP, listening)\n", address)
@@ -911,6 +1033,31 @@ func addDeviceKeys(existing string, texts []string, ternOnly bool) []string {
 	return added
 }
 
+// authorizeKeys appends the keys from texts that are not already in existing,
+// keeping only Tern device keys when ternOnly, and writes the merged file. It
+// returns the keys it added (nil when the file already had all of them).
+func authorizeKeys(container, path, existing string, texts []string, ternOnly bool) ([]authorizedKey, error) {
+	lines := addDeviceKeys(existing, texts, ternOnly)
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	content := strings.TrimRight(existing, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	content += strings.Join(lines, "\n") + "\n"
+	if err := dxRun(container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1"`, "sh", path); err != nil {
+		return nil, fmt.Errorf("write %s: %w", path, err)
+	}
+	added := make([]authorizedKey, 0, len(lines))
+	for _, line := range lines {
+		if k, ok := parseKeyLine(line); ok {
+			added = append(added, k)
+		}
+	}
+	return added, nil
+}
+
 func cmdAuthorizeDevices(args []string) error {
 	fs := flag.NewFlagSet("authorize-devices", flag.ContinueOnError)
 	key := fs.String("key", "", "file to copy every key from (default: ~/.ssh/authorized_keys, Tern device keys only)")
@@ -921,6 +1068,9 @@ func cmdAuthorizeDevices(args []string) error {
 	if err := validateName(container); err != nil {
 		return err
 	}
+	if err := checkHostHome(); err != nil {
+		return err
+	}
 	c, err := loadConfig(container)
 	if err != nil {
 		return err
@@ -928,7 +1078,7 @@ func cmdAuthorizeDevices(args []string) error {
 	source := *key
 	ternOnly := source == ""
 	if ternOnly {
-		source = filepath.Join(hostHome(), ".ssh", "authorized_keys")
+		source = hostAuthorizedKeys()
 	}
 	b, err := os.ReadFile(source)
 	if err != nil {
@@ -938,24 +1088,17 @@ func cmdAuthorizeDevices(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read %s in %s: %w", c.Authorized, c.Container, err)
 	}
-	added := addDeviceKeys(existing, []string{string(b)}, ternOnly)
+	added, err := authorizeKeys(c.Container, c.Authorized, existing, []string{string(b)}, ternOnly)
+	if err != nil {
+		return err
+	}
 	if len(added) == 0 {
 		fmt.Printf("devices    %s already has every key from %s\n", c.Authorized, source)
 		return nil
 	}
-	content := strings.TrimRight(existing, "\n")
-	if content != "" {
-		content += "\n"
-	}
-	content += strings.Join(added, "\n") + "\n"
-	if err := dxRun(c.Container, strings.NewReader(content), io.Discard, "sh", "-c", `umask 077; cat > "$1"`, "sh", c.Authorized); err != nil {
-		return fmt.Errorf("write %s: %w", c.Authorized, err)
-	}
 	fmt.Printf("devices    added %d key(s) to %s from %s\n", len(added), c.Authorized, source)
-	for _, line := range added {
-		if k, ok := parseKeyLine(line); ok {
-			fmt.Printf("           %s %s\n", k.typ, k.comment)
-		}
+	for _, k := range added {
+		fmt.Printf("           %s %s\n", k.typ, k.comment)
 	}
 	return nil
 }
@@ -970,6 +1113,9 @@ func cmdUninstall(args []string) error {
 		return err
 	}
 	if err := validateName(container); err != nil {
+		return err
+	}
+	if err := checkHostHome(); err != nil {
 		return err
 	}
 	c, err := loadConfig(container)
@@ -997,7 +1143,12 @@ func cmdUninstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	removed := removedRelay || removedLoop
+	// The name catches an entry made with an older endpoint id.
+	removedNamed, err := removeHostsNamed(hostsFile, c.Container)
+	if err != nil {
+		return err
+	}
+	removed := removedRelay || removedLoop || removedNamed
 	if err := os.Remove(registryPath(c.Container)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
