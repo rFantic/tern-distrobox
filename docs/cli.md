@@ -62,12 +62,16 @@ Pipeline:
    (free), or it equals the previous install's port while that install's unit is active.
    Without `--port`: reuse the previous port when the unit is active or the port is free;
    otherwise `freePort` scans 8377..8576 and returns the first UDP port that binds.
-4. **Container state.** `mkdir -p -m 700 StateDir`; append the client key to `Authorized`
-   (mode 0600, add-only by key body). Host key: `tern remote host-key --state-dir StateDir`,
-   JSON `{"fingerprint": ...}`; required.
+4. **Container state.** `mkdir -p -m 700 StateDir`; append the client key and every Tern
+   device key from the host's `~/.ssh/authorized_keys` (comments `tern`, `tern-*`, `tern@`,
+   `tern `) to `Authorized` (mode 0600, add-only by key body). The app logs in with its
+   paired key, so authorizing only `id_*.pub` lets doctor pass but refuses a Tern window.
+   Host key: `tern remote host-key --state-dir StateDir`, JSON `{"fingerprint": ...}`;
+   required.
 5. **Unit.** Render `serveUnitTemplate` with container, listen address, container home,
    Tern path, state dir, authorized keys path, daemon socket and an `ExecStop` pattern
-   (`^` + regexp-escaped `tern remote serve --user --listen <address>`). Write
+   (`^` + regexp-escaped `tern remote serve --user --listen <address>`, with backslashes
+   doubled for systemd's unit-file parser). Write
    `~/.config/systemd/user/tern-<container>.service`, `systemctl --user daemon-reload`,
    `enable`, then `restart` unless `--no-start`.
 6. **Hosts entry.** Unless `--no-start`, read the relay endpoint id from the service
@@ -77,8 +81,8 @@ Pipeline:
    remove the loopback entry for the same container. Upsert `<address>\t<container>` into
    `hostTernConfigDir()/hosts`.
 7. **Persist + verify.** Write the registry (mode 0600), `tern remote trust <address>
-   <fingerprint>`, then `tern remote doctor <address>` (20 tries x 500 ms). A doctor failure
-   fails `install`.
+   <fingerprint>`, then `tern remote doctor <address>` (45 s per attempt, 3 min total, so a
+   hung doctor fails install instead of blocking it). A doctor failure fails `install`.
 
 `install` is idempotent. Existing authorized keys are preserved; the unit is regenerated;
 the hosts entry is replaced in place; the registry is overwritten. Changing `--port`,
@@ -102,17 +106,20 @@ Prints:
 - `unit` - `systemctl --user is-active tern-<container>.service`
 - `listen` - UDP address plus whether it binds right now (`udpTakenAt`)
 - `host key` - `tern remote host-key` fingerprint from container state
+- `devices` - how many of the host's Tern device keys are in the container's
+  `authorized_keys`, plus an `authorize-devices` hint when some are missing
 - `daemon` - `idle (no socket; the service starts it when a window connects)` when the
   container has no daemon socket, else the socket path followed by `tern ls` sessions run
   with `TERN_DAEMON_SOCKET=<socket>`
-- `doctor` - output of `tern remote doctor <dialAddress>`
+- `doctor` - output of `tern remote doctor <dialAddress>` (bounded at 45 s)
 
 Exits non-zero when doctor fails.
 
 ### `authorize-devices <container> [--key FILE]`
 
 Copies public keys into the container's `authorized_keys`, adding only bodies not already
-present.
+present. `install` already does this for the device keys paired at install time; run this
+after pairing a new device (a phone, another computer) so it may log in.
 
 - Default: read `~/.ssh/authorized_keys` on the host and keep only Tern device keys. Those
   are keys whose comment is `tern`, starts with `tern-`/`tern@`/`tern ` (Tern writes

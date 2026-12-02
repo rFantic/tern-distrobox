@@ -172,8 +172,12 @@ Two directions, both in the container's `~/.config/tern/`:
 
 - **Client -> container:** `<stateDir>/authorized_keys`, passed to `tern remote serve
   --authorized-keys`. `install` adds the host user's public key (default: first existing
-  `id_*.pub`). It is add-only: keys added later by `authorize-devices` survive a reinstall.
-  Writes are `umask 077` and mode 0600.
+  `id_*.pub`) **and every Tern device key** in the host's `~/.ssh/authorized_keys`
+  (comments `tern`, `tern-*`, `tern@`, `tern `). Tern's app and a paired phone log in with
+  those device keys (`tern-paired` for the app), not with `id_*.pub`, so authorizing only
+  the default key runs a passing doctor that still cannot attach a window. The file is
+  add-only: keys added later by `authorize-devices` survive a reinstall. Writes are
+  `umask 077` and mode 0600.
 - **Container -> client:** the host key, generated once with
   `tern remote host-key --state-dir <stateDir>` and persisted in that state dir. Its
   fingerprint is printed by `install`/`status` and pinned by `tern remote trust`.
@@ -220,6 +224,7 @@ network namespace:
 | Hosts entry is `user@127.0.0.1:<port>` and Tern shows local sessions | Relay endpoint not read yet, so the fallback address was used | `status` re-reads the journal; re-run `install` after the relay line appears, or set it in the registry via reinstall |
 | `doctor` fails after a reinstall | Host key changed (e.g. `--purge` deleted the state dir) and the client pinned the old one | `install` re-pins with `tern remote trust` |
 | Phone cannot authenticate | Phone's Tern-paired key is only in the host's `authorized_keys` | `authorize-devices <c>`, then add `user@<endpoint-id>` on the phone |
+| The app is denied over relay but `doctor` passes | Container `authorized_keys` lacks the app's `tern-paired` key; doctor used `id_*.pub` | `authorize-devices <c>` (current `install` does this automatically), then reconnect |
 | Explicit `--port` refused | Another process - often the host's 8376 service or a previous container unit - holds it | Pick another port; container services are independent UDP listeners |
 | `status`: `daemon idle (no socket...)` | No window attached; daemon not started or already idle-exited | Expected; attach a Tern window |
 | `status` fails: `not installed (no registry entry ...)` | Registry missing (fresh host, removed file, different host home) | `install <c>` again |
