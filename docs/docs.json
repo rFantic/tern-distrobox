@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "docs": [
+    {
+      "id": "cli",
+      "file": "docs/cli.md",
+      "title": "CLI reference and install pipeline",
+      "tags": ["cli", "install", "systemd", "distrobox", "tern"],
+      "scope": "cli",
+      "source_files": ["main.go"],
+      "analyzed_commit": "6d29ec044e5f05f819d6bb33cf833bbb3d60de5b",
+      "analyzed_at": "2026-12-02T07:57:44Z",
+      "status": "current"
+    },
+    {
+      "id": "service-runtime",
+      "file": "docs/service-runtime.md",
+      "title": "Service runtime - unit, session daemon, relay and hosts",
+      "tags": ["systemd", "daemon", "relay", "ssh", "troubleshooting"],
+      "scope": "runtime",
+      "source_files": ["main.go"],
+      "analyzed_commit": "6d29ec044e5f05f819d6bb33cf833bbb3d60de5b",
+      "analyzed_at": "2026-12-02T07:57:44Z",
+      "status": "current"
+    }
+  ]
+}
