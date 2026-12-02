@@ -8,8 +8,8 @@
       "tags": ["cli", "install", "systemd", "distrobox", "tern"],
       "scope": "cli",
       "source_files": ["main.go"],
-      "analyzed_commit": "6d29ec044e5f05f819d6bb33cf833bbb3d60de5b",
-      "analyzed_at": "2026-12-02T07:57:44Z",
+      "analyzed_commit": "4679626a5cb4320b53f215ad389544e070110469",
+      "analyzed_at": "2026-12-02T22:01:11Z",
       "status": "current"
     },
     {
@@ -19,8 +19,8 @@
       "tags": ["systemd", "daemon", "relay", "ssh", "troubleshooting"],
       "scope": "runtime",
       "source_files": ["main.go"],
-      "analyzed_commit": "6d29ec044e5f05f819d6bb33cf833bbb3d60de5b",
-      "analyzed_at": "2026-12-02T07:57:44Z",
+      "analyzed_commit": "4679626a5cb4320b53f215ad389544e070110469",
+      "analyzed_at": "2026-12-02T22:01:11Z",
       "status": "current"
     }
   ]

@@ -5,8 +5,8 @@ tags: [systemd, daemon, relay, ssh, troubleshooting]
 scope: runtime
 source_files:
   - main.go
-analyzed_commit: 6d29ec044e5f05f819d6bb33cf833bbb3d60de5b
-analyzed_at: 2026-12-02T07:57:44Z
+analyzed_commit: 4679626a5cb4320b53f215ad389544e070110469
+analyzed_at: 2026-12-02T22:01:11Z
 status: current
 ---
 
@@ -55,7 +55,7 @@ StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=<container $HOME>
 ExecStart=/usr/bin/distrobox enter -T -n <container> -- /usr/bin/env TERN_DAEMON_SOCKET=<socketDir>/daemon.sock <tern> remote serve --user --listen <address> --state-dir <stateDir> --authorized-keys <authorizedKeys>
-ExecStop=-/usr/bin/distrobox enter -T -n <container> -- pkill -TERM -f "^(...)$"
+ExecStop=-/usr/bin/distrobox enter -T -n <container> -- pkill -TERM -f "^<tern> remote serve .*--state-dir <stateDir> "
 Restart=always
 RestartSec=5
 
@@ -74,11 +74,16 @@ Properties that matter:
 - **`Restart=always`, `RestartSec=5`, `StartLimitIntervalSec=0`.** A crashed serve is
   restarted; restarts are not rate-limited. Note the side effect: a restart replaces the
   session daemon, so panes attached to the previous daemon are gone.
-- **`ExecStop` is a targeted `pkill`.** The unit stops by `TERM`-ing exactly the serve
-  command line (`^` + quoted `tern remote serve --user --listen <address>`), not by relying
-  on the distrobox wrapper's process name. This also means a stale serve process with a
-  different `--listen` value is not killed by the current unit; re-run `install` after
-  changing the address.
+- **`ExecStop` is a targeted `pkill`.** It matches the serve command for the unit's
+  `--state-dir` (`^` + escaped tern path + `remote serve ...` + `--state-dir <stateDir> `),
+  not the distrobox wrapper's process name. Changing `--listen` therefore does not orphan
+  the serve: `install` stops the unit, then runs the same `pkill -TERM -f` inside the
+  container, then starts once.
+- **The unit must be the file systemd loaded.** After `daemon-reload`, `install` reads
+  `systemctl --user show <unit> --property=FragmentPath --value` and refuses to continue
+  when it differs from the generated path. This catches a host home resolved to the
+  container home: the old host unit would otherwise keep running while the install wrote a
+  new file elsewhere.
 - **The service does not run a daemon directly.** `tern remote serve --user` listens,
   authorizes clients with `--authorized-keys`, and starts/fronts the session daemon on the
   first client. The daemon exits when idle. `status` therefore reads `daemon idle` on a
@@ -142,8 +147,8 @@ A Tern host address is `user@addr`. For this tool, `addr` is one of:
 
 The endpoint id is what the service *dialed the relay with*; it is printed to the journal
 on startup (e.g. `endpoint id <hex>` or JSON `"endpoint_id":"<hex>"`). `install` reads the
-last match from the last 400 journal lines (10 tries x 500 ms). `status` re-reads it when
-the registry has none.
+last match from the last 400 journal lines (20 tries x 500 ms). `status` re-reads it when
+the registry has none, persists it, and reconciles the hosts entry.
 
 Why the relay form is preferred even on the same machine: a loopback remote host is read by
 Tern as *this machine*, so its host list shows the local sessions. The same symptom as the
@@ -156,9 +161,12 @@ entry for that container and writes only the relay entry:
 ```
 
 The hosts file is `hostTernConfigDir()/hosts`, i.e. `$TERN_CONFIG_DIR/hosts` or
-`~/.config/tern/hosts`. Entries are tab-separated; existing entries with the same address
-are replaced in place and the rest of the file is preserved. `uninstall` removes whichever
-of the two forms the registry implies, plus the loopback form.
+`~/.config/tern/hosts`. Entries are tab-separated. The tool keeps **one entry per container
+name**: `install` and `status` remove every other entry named for the container (old
+addresses included), drop the loopback entry when the endpoint is known, and upsert the
+relay entry, preserving other hosts. `uninstall` removes the entries by address and by
+name. Without a relay endpoint, `install` writes the loopback entry and `status` replaces it
+as soon as the endpoint id is read.
 
 Host-key trust is separate from authorization: `install` pins the container's host key
 fingerprint with `tern remote trust <address> <fingerprint>` after writing the hosts entry,
@@ -172,16 +180,18 @@ Two directions, both in the container's `~/.config/tern/`:
 
 - **Client -> container:** `<stateDir>/authorized_keys`, passed to `tern remote serve
   --authorized-keys`. `install` adds the host user's public key (default: first existing
-  `id_*.pub`). It is add-only: keys added later by `authorize-devices` survive a reinstall.
-  Writes are `umask 077` and mode 0600.
+  `id_*.pub`) and every Tern device key already in the host's `~/.ssh/authorized_keys`
+  (`tern`, `tern-*`, `tern@*`, `tern *` comments). It is add-only: keys added later by
+  `authorize-devices` survive a reinstall. Writes are `umask 077` and mode 0600.
 - **Container -> client:** the host key, generated once with
   `tern remote host-key --state-dir <stateDir>` and persisted in that state dir. Its
   fingerprint is printed by `install`/`status` and pinned by `tern remote trust`.
 
 `authorize-devices` exists because Tern's pairing writes device keys into the host's
-`~/.ssh/authorized_keys` with a `tern-*` comment. Copying only those keys to the container
-lets a paired phone authenticate to the container host without hand-editing files; a plain
-`--key FILE` copies all keys from an arbitrary file.
+`~/.ssh/authorized_keys` with a `tern-*` comment. `install` copies the ones already there;
+for a device paired later, this command copies only those keys to the container so a paired
+phone can authenticate to the container host without hand-editing files. A plain `--key
+FILE` copies all keys from an arbitrary file.
 
 ## Ports
 
@@ -198,8 +208,10 @@ network namespace:
 
 ## Lifecycle
 
-1. `install`: state dir + client key + host key, unit written/enabled/restarted, endpoint id
-   read, hosts entry written, trust pinned, doctor passes.
+1. `install`: state dir + client and Tern device keys + host key; unit written, enabled and
+   checked against systemd's `FragmentPath`; old serve stopped and a new one started (unless
+   `--no-start`); endpoint id read; hosts entry reconciled by name; trust pinned; doctor
+   passes.
 2. A Tern window attaches to `<user>@<endpoint-id>` (or the direct address). The service
    authorizes the window's key, the serve process attaches to the container socket, and the
    container daemon starts (first attach) with the container environment.
@@ -207,21 +219,25 @@ network namespace:
    container's Tern state, so resume lists differ from the host's.
 4. When no client is attached, the daemon exits. The listener keeps running; the next attach
    starts a fresh daemon (fresh session list).
-5. `uninstall` stops the unit (which `TERM`s the serve process, dropping the daemon),
-   removes the unit and hosts entry, and deletes the registry. `--purge` also deletes the
-   container state (host key, authorized keys).
+5. `status` re-reads a missing endpoint, persists it, and reconciles the hosts entry without
+   restarting the service.
+6. `uninstall` stops the unit (which `TERM`s the serve process, dropping the daemon),
+   removes the unit and every hosts entry for the container, and deletes the registry.
+   `--purge` also deletes the container state (host key, authorized keys).
 
 ## Failure modes
 
 | Symptom | Cause | Check / fix |
 |---|---|---|
-| Panes have host `$HOME`; resume lists host sessions; `ss -xp` shows attach to `tern/daemon.sock` | Unit lacks `TERN_DAEMON_SOCKET` (older install) or points at the default path | `grep ExecStart ~/.config/systemd/user/tern-<c>.service`; re-run `install` |
+| Panes have host `$HOME`; resume lists host sessions; `ss -xp` shows attach to `tern/daemon.sock` | Unit lacks `TERN_DAEMON_SOCKET` (older install), points at the default path, or a stray unit is loaded from the container home | `systemctl --user show tern-<c> -p FragmentPath`; `grep ExecStart ~/.config/systemd/user/tern-<c>.service`; remove the stray unit and re-run `install` |
+| `install` fails: `unit ... resolves to "...", not "..."` | Systemd loaded a unit from another path (typically an older install that wrote into the container home) | Remove the stray unit (`~/.config/systemd/user/tern-<c>.service` inside the container), fix `DISTROBOX_HOST_HOME`, re-run `install` |
+| `install`/`status`: `host home is unknown; set DISTROBOX_HOST_HOME` | Inside a container, `DISTROBOX_HOST_HOME` unset, and `distrobox-host-exec` failed or timed out | Run from `distrobox enter`, or set `DISTROBOX_HOST_HOME`; host state is not written into the container home |
 | Window keeps reconnecting; journal repeats `remote client attached` | A service restart killed the daemon the window was on; the window retries against the new serve | Inspect `journalctl --user -u tern-<c> -n 100`; reconnect the window |
-| Hosts entry is `user@127.0.0.1:<port>` and Tern shows local sessions | Relay endpoint not read yet, so the fallback address was used | `status` re-reads the journal; re-run `install` after the relay line appears, or set it in the registry via reinstall |
+| Hosts entry is `user@127.0.0.1:<port>` and Tern shows local sessions | Relay endpoint not read yet, so the fallback address was used | Run `status`: it re-reads the journal, persists the endpoint, and replaces the entry; re-run `install` if needed |
 | `doctor` fails after a reinstall | Host key changed (e.g. `--purge` deleted the state dir) and the client pinned the old one | `install` re-pins with `tern remote trust` |
 | Phone cannot authenticate | Phone's Tern-paired key is only in the host's `authorized_keys` | `authorize-devices <c>`, then add `user@<endpoint-id>` on the phone |
 | Explicit `--port` refused | Another process - often the host's 8376 service or a previous container unit - holds it | Pick another port; container services are independent UDP listeners |
 | `status`: `daemon idle (no socket...)` | No window attached; daemon not started or already idle-exited | Expected; attach a Tern window |
 | `status` fails: `not installed (no registry entry ...)` | Registry missing (fresh host, removed file, different host home) | `install <c>` again |
-| Service active but no relay line in `status` | Relay endpoint id not in the last 400 journal lines / not yet logged | Attach once, then `status`; or `journalctl --user -u tern-<c> \| grep -i endpoint` |
+| Service active but no relay line in `status` | Relay endpoint id not in the last 400 journal lines / not yet logged | Attach once, then `status` (it persists the id); or `journalctl --user -u tern-<c> \| grep -i endpoint` |
 | Unit edits do not survive | Generated file; `install` overwrites it | Change flags and re-run `install` |

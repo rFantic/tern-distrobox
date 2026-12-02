@@ -36,7 +36,10 @@ both sides can see it; the daemon exits when idle, like the host's own.
 
 Works from the container shell too: host commands are routed through
 `distrobox-host-exec`, and the host home/config dirs are resolved through
-`DISTROBOX_HOST_HOME`.
+`DISTROBOX_HOST_HOME`. When that variable is unset (for example a service or an
+agent started without `distrobox enter`), the tool asks the host for its home via
+`distrobox-host-exec`. If the host home cannot be determined, commands that write
+host-side state refuse instead of writing into the container home.
 
 ## Build
 
@@ -64,6 +67,7 @@ listen     [::]:8377 (UDP)
 state      /home/nghianh/.config/tern
 tern       /home/nghianh/.local/bin/tern (host: /home/nghianh/.local/bin/tern)
 client key /home/nghianh/.ssh/id_ed25519.pub (added)
+devices    added 1 Tern device key(s) from /home/nghianh/.ssh/authorized_keys
 host key   SHA256:...
 unit       /home/nghianh/.config/systemd/user/tern-trixie.service
 service    tern-trixie.service restarted
@@ -86,16 +90,18 @@ doctor
 
 Flags and the container name may appear in any order. Re-running `install` is safe: it
 reuses the port of a running install, keeps existing authorized keys (the key set is
-additive), regenerates the unit from the same template, and re-runs trust and doctor.
+additive), regenerates the unit from the same template, verifies systemd loaded that file,
+stops the old service plus any stale serve, reconciles the hosts entry by name, and re-runs
+trust and doctor.
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `install <container> [flags]` | Write container state (host key, authorized keys), the user unit `tern-<container>.service`, the Tern hosts entry and pinned host key, then run `tern remote doctor`. |
-| `status <container>` | Unit state, listener, host key fingerprint, relay address, daemon socket and its sessions, doctor output. Exits non-zero if doctor fails. |
+| `install <container> [flags]` | Write container state (host key, authorized keys, Tern device keys), the user unit `tern-<container>.service`, the Tern hosts entry and pinned host key, reconcile the hosts entry by container name, then run `tern remote doctor`. |
+| `status <container>` | Unit state, listener, host key fingerprint, relay address, daemon socket and its sessions, doctor output. Re-reads and persists a missing relay endpoint, reconciles the hosts entry, and warns when the unit on disk differs from the registry. Exits non-zero if doctor fails. |
 | `authorize-devices <container> [--key FILE]` | Add device keys to the container's `authorized_keys` (additive). Default source is the host's `~/.ssh/authorized_keys`, limited to Tern-paired device keys; `--key FILE` copies every key in that file. |
-| `uninstall <container> [--purge]` | Disable and remove the unit (and the legacy `tern-<container>-daemon.service`), reload systemd, remove the hosts entry and registry entry. `--purge` also deletes the container-side service state. |
+| `uninstall <container> [--purge]` | Disable and remove the unit (and the legacy `tern-<container>-daemon.service`), reload systemd, remove the hosts entries for the container (by address and by name) and the registry entry. `--purge` also deletes the container-side service state. |
 
 Set `TERN_CONFIG_DIR` to point at a non-default Tern config dir on the host.
 
@@ -106,17 +112,24 @@ Set `TERN_CONFIG_DIR` to point at a non-default Tern config dir on the host.
 2. Picks the UDP port: `--port` when free (or already this install's), else the previous
    port, else the first free port from 8377. Validates that it can bind.
 3. Creates `$HOME/.config/tern` (mode 0700) in the container, and **adds** the client key
-   to `authorized_keys` (mode 0600) without dropping keys already there.
+   plus every Tern device key already in the host's `~/.ssh/authorized_keys` to
+   `authorized_keys` (mode 0600) without dropping keys already there. Devices paired after
+   the install need `authorize-devices`.
 4. Generates the host key with `tern remote host-key --state-dir ...` (the key persists).
 5. Writes and enables `tern-<container>.service`; starts/restarts it unless `--no-start`.
-   The unit runs `distrobox enter -T -n <container> -- env TERN_DAEMON_SOCKET=... tern
-   remote serve --user --listen ... --state-dir ... --authorized-keys ...`, with
-   `Restart=always` and `WorkingDirectory=<container $HOME>`.
-6. Reads the relay endpoint id from the service journal and writes the Tern hosts entry
-   `<user>@<endpoint-id>\t<container>`; when the endpoint id is known it drops the loopback
-   entry (`<user>@127.0.0.1:<port>`) for the same container.
-7. Saves the registry, pins the host key with `tern remote trust`, and runs
-   `tern remote doctor` (20 attempts, 500 ms apart).
+   After `daemon-reload` it checks systemd's `FragmentPath` for the unit and refuses to
+   manage a unit loaded from anywhere else. The restart stops the loaded unit, pkills a
+   serve left by an install with another `--listen` (matched by the `--state-dir` argument),
+   and starts once. The unit runs `distrobox enter -T -n <container> -- env
+   TERN_DAEMON_SOCKET=... tern remote serve --user --listen ... --state-dir ...
+   --authorized-keys ...`, with `Restart=always` and `WorkingDirectory=<container $HOME>`.
+6. Unless `--no-start`, reads the relay endpoint id from the service journal (20 tries,
+   500 ms apart). Reconciles the Tern hosts entry **by container name**: it drops every
+   other entry for that name (old addresses, a loopback fallback, duplicates) and upserts
+   `<user>@<endpoint-id>\t<container>` when the endpoint is known, else the loopback entry.
+   `status` replaces the loopback address once the id appears.
+7. Saves the registry. Unless `--no-start`, pins the host key with `tern remote trust` and
+   runs `tern remote doctor` (20 attempts, 500 ms apart).
 
 ## State and files
 
@@ -146,6 +159,33 @@ older version; re-run `./tern-distrobox install trixie`.
 `omp` sessions follow the same split: a Tern window attached to the host host lists the
 host's session store; a window attached to the container host lists the container's store.
 
+If `status` prints a `config` line, the unit on disk differs from the registry (for example
+after an older install or a manual edit); re-run `install`.
+
+### `host home is unknown`
+
+```text
+inside a distrobox container but the host home is unknown; set DISTROBOX_HOST_HOME
+```
+
+The command runs inside a container, `DISTROBOX_HOST_HOME` is unset, and
+`distrobox-host-exec sh -c 'printf %s "$HOME"'` failed or timed out (10 s). Host-side state
+(units, registry, hosts, keys) is deliberately not written into the container home. Run the
+command from a `distrobox enter` shell, or set `DISTROBOX_HOST_HOME` to the host home.
+
+### `install` refuses to manage another unit
+
+```text
+unit tern-trixie.service resolves to "...", not "..."; refusing to manage another unit
+```
+
+Systemd loaded a unit from a different path than the one this install wrote. This is what
+happens after an older version wrote the unit into the container home: the host service
+keeps running from the old path while the install writes a new file. Remove the stray unit
+(inside the container: `~/.config/systemd/user/tern-<container>.service`), make sure the
+host home is right, then re-run `install`. The tool never takes over a unit it did not
+write.
+
 ### `status` says `daemon idle`
 
 Expected when no Tern window is attached: the service is up, and the daemon starts on the
@@ -159,9 +199,10 @@ running port). Pick another port, or bind a specific address with
 
 ### A phone cannot reach the container
 
-Run `authorize-devices <container>`, then add the host's relay address
-(`<user>@<endpoint-id>`, shown by `status`) on the phone. The phone connects through the
-relay, not the LAN address, unless it is on the same network.
+`install` copies Tern-paired device keys that are already in the host's
+`authorized_keys`; a device paired later needs `authorize-devices <container>`. Then add the
+host's relay address (`<user>@<endpoint-id>`, shown by `status`) on the phone. The phone
+connects through the relay, not the LAN address, unless it is on the same network.
 
 ### The window keeps reconnecting
 
@@ -177,9 +218,9 @@ $ go vet ./...
 $ go test ./...
 ```
 
-`main_test.go` covers the unit template rendering, hosts-file editing, key merging, listen
-address parsing, and flag/name parsing. The project has no dependencies beyond the Go
-standard library.
+`main_test.go` covers the unit template rendering, hosts-file editing and name-based
+reconciliation, key merging, host path/config resolution, listen address parsing, and
+flag/name parsing. The project has no dependencies beyond the Go standard library.
 
 ## Docs
 

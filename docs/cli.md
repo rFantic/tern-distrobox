@@ -5,8 +5,8 @@ tags: [cli, install, systemd, distrobox, tern]
 scope: cli
 source_files:
   - main.go
-analyzed_commit: 6d29ec044e5f05f819d6bb33cf833bbb3d60de5b
-analyzed_at: 2026-12-02T07:57:44Z
+analyzed_commit: 4679626a5cb4320b53f215ad389544e070110469
+analyzed_at: 2026-12-02T22:01:11Z
 status: current
 ---
 
@@ -21,7 +21,13 @@ the container to Tern; see [service-runtime](service-runtime.md) for the runtime
 The CLI works both on the host and inside the container. All *host* commands (`systemctl`,
 `journalctl`, `distrobox`, host `tern`) go through `hostCmd`, which wraps them in
 `distrobox-host-exec` when `/run/.containerenv` exists. Host paths are resolved with
-`hostHome()` (honors `DISTROBOX_HOST_HOME`) and `hostTernConfigDir()`.
+`hostHome()`: it honors `DISTROBOX_HOST_HOME`, and inside a container without it asks the
+host through `distrobox-host-exec sh -c 'printf %s "$HOME"'` (10 s timeout, result cached).
+`hostTernConfigDir()` uses `TERN_CONFIG_DIR`, then the host's `XDG_CONFIG_HOME` on the host,
+then `hostHome()/.config/tern`; inside a container the container's `XDG_CONFIG_HOME` is
+ignored. Commands that write host-side state call `checkHostHome()` after validating the
+name and fail with `inside a distrobox container but the host home is unknown; set
+DISTROBOX_HOST_HOME` rather than write into the container home.
 
 Container commands are wrapped as `distrobox enter -T -n <container> -- <cmd>` (`-T`
 disables a TTY; stdin/stdout are piped). Commands that must read a pipe use `sh -c` with
@@ -50,7 +56,7 @@ command, bad flags, wrong number of names). Errors print as `tern-distrobox: <er
 | `--tern` | path | none | Tern binary inside the container; validated executable with `test -x`. |
 | `--no-start` | bool | `false` | Write unit + hosts entry, skip start, endpoint read, trust and doctor. |
 
-Pipeline:
+Pipeline (after the container name validates and `checkHostHome()` passes):
 
 1. **Detect container facts.** `id -un`, `printenv HOME`, `printenv XDG_CONFIG_HOME`.
    `StateDir = ${XDG_CONFIG_HOME:-$HOME/.config}/tern`,
@@ -63,22 +69,30 @@ Pipeline:
    Without `--port`: reuse the previous port when the unit is active or the port is free;
    otherwise `freePort` scans 8377..8576 and returns the first UDP port that binds.
 4. **Container state.** `mkdir -p -m 700 StateDir`; append the client key to `Authorized`
-   (mode 0600, add-only by key body). Host key: `tern remote host-key --state-dir StateDir`,
-   JSON `{"fingerprint": ...}`; required.
+   (mode 0600, add-only by key body). Then read the host's `~/.ssh/authorized_keys` and
+   append every Tern device key (`tern`, `tern-*`, `tern@*`, `tern *` comments; add-only).
+   Host key: `tern remote host-key --state-dir StateDir`, JSON `{"fingerprint": ...}`;
+   required.
 5. **Unit.** Render `serveUnitTemplate` with container, listen address, container home,
-   Tern path, state dir, authorized keys path, daemon socket and an `ExecStop` pattern
-   (`^` + regexp-escaped `tern remote serve --user --listen <address>`). Write
-   `~/.config/systemd/user/tern-<container>.service`, `systemctl --user daemon-reload`,
-   `enable`, then `restart` unless `--no-start`.
-6. **Hosts entry.** Unless `--no-start`, read the relay endpoint id from the service
+   Tern path, state dir, authorized keys path, daemon socket and an `ExecStop` pattern that
+   matches the serve's `--state-dir` (`^` + escaped tern path + `remote serve ...` + the
+   state dir). Write `~/.config/systemd/user/tern-<container>.service`,
+   `systemctl --user daemon-reload`, then verify systemd's
+   `show <unit> --property=FragmentPath --value` equals the written path; otherwise fail
+   with `unit <unit> resolves to "<path>", not "<path>"; refusing to manage another unit`.
+   `enable`, then unless `--no-start`: `stop`, `pkill -TERM -f` (inside the container) for
+   a serve left by an install with another address, and `start`.
+6. **Hosts entry.** When not `--no-start`, read the relay endpoint id from the service
    journal (`journalctl --user -u tern-<container> -n 400`, last match of
-   `endpoint id <64 hex>` or `"endpoint_id":"<64 hex>"`, 10 tries x 500 ms). Entry address
-   is `user@endpoint` when known, else `user@127.0.0.1:port`. When the endpoint is known,
-   remove the loopback entry for the same container. Upsert `<address>\t<container>` into
-   `hostTernConfigDir()/hosts`.
-7. **Persist + verify.** Write the registry (mode 0600), `tern remote trust <address>
-   <fingerprint>`, then `tern remote doctor <address>` (20 tries x 500 ms). A doctor failure
-   fails `install`.
+   `endpoint id <64 hex>` or `"endpoint_id":"<64 hex>"`, 20 tries x 500 ms). Reconcile
+   **by container name**: remove every other entry for the name, remove the loopback entry
+   when the endpoint is known, and upsert `<address>\t<container>` into
+   `hostTernConfigDir()/hosts`. The address is `user@endpoint` when known (fresh or from the
+   registry), else `user@127.0.0.1:port`. This also runs with `--no-start`, so the hosts
+   file gets the best address available.
+7. **Persist + verify.** Write the registry (mode 0600). With `--no-start`, stop here.
+   Otherwise print the relay address, `tern remote trust <address> <fingerprint>`, then
+   `tern remote doctor <address>` (20 tries x 500 ms). A doctor failure fails `install`.
 
 `install` is idempotent. Existing authorized keys are preserved; the unit is regenerated;
 the hosts entry is replaced in place; the registry is overwritten. Changing `--port`,
@@ -87,7 +101,7 @@ service.
 
 ### `status <container>`
 
-Requires a registry entry; otherwise:
+Validates the name and host home, then requires a registry entry; otherwise:
 
 ```
 not installed (no registry entry for "<name>"); run: tern-distrobox install <name>
@@ -97,9 +111,14 @@ Prints:
 
 - `container` - name, user, home
 - `address` - `user@127.0.0.1:port`
-- `relay` - `user@endpoint (through https://my.omp.sh/)` when the endpoint is known; if the
-  registry lacks it, `status` re-reads the journal and (on success) does not persist it
-- `unit` - `systemctl --user is-active tern-<container>.service`
+- `relay` - `user@endpoint (through https://my.omp.sh/)` when the endpoint is known. If the
+  registry lacks it, `status` re-reads the journal, persists the endpoint in the registry,
+  and reconciles the hosts entry: it removes other entries for the container name, drops the
+  loopback entry, and upserts the relay entry
+- `hosts` - printed only when that reconciliation changed the hosts file
+- `unit` - `systemctl --user is-active tern-<container>.service` (it does not start it)
+- `config` - printed when the unit file is missing or does not match the registry's daemon
+  socket/listen; the fix is `install`
 - `listen` - UDP address plus whether it binds right now (`udpTakenAt`)
 - `host key` - `tern remote host-key` fingerprint from container state
 - `daemon` - `idle (no socket; the service starts it when a window connects)` when the
@@ -129,15 +148,17 @@ Reports `devices    added N key(s) to <path> from <source>` and one line per key
 
 A phone reaches the container as a host either at `<user>@<LAN ip>:<port>` or through the
 relay as `<user>@<endpoint-id>`. The relay path still needs the phone's public key in the
-container's `authorized_keys`; that is what this command copies.
+container's `authorized_keys`. `install` already copies the Tern device keys present at
+install time; this command is for a device paired afterwards.
 
 ### `uninstall <container> [--purge]`
 
 1. `systemctl --user disable --now` and delete both `tern-<container>.service` and the
    legacy `tern-<container>-daemon.service` (the legacy name may exist from older installs).
 2. `systemctl --user daemon-reload`.
-3. Remove both possible hosts entries: `dialAddress` (relay if known, else loopback) and the
-   loopback address.
+3. Remove the container's hosts entries: `dialAddress` (relay if known, else loopback), the
+   loopback address, and every other entry named for the container (name-based
+   reconciliation).
 4. Delete the registry entry.
 5. `--purge`: `rm -rf -- "$StateDir"` inside the container, after refusing any path that
    does not end in `/tern` (and is not exactly `/tern`). This deletes the host key and
@@ -172,10 +193,12 @@ systemctl errors are reported to stderr but do not abort the rest of the removal
 
 - `TERN_CONFIG_DIR` - host Tern config dir, default `~/.config/tern`, used for the hosts
   file and passed to host `tern` calls. When set, it wins over everything else.
-- `DISTROBOX_HOST_HOME` - set by distrobox inside the container; makes all host-path
-  resolution use the host home rather than the container home.
-- `XDG_CONFIG_HOME` - used for Tern config dir on the host (when not inside distrobox) and
-  for the container's state root.
+- `DISTROBOX_HOST_HOME` - the host user's home. Set by distrobox inside the container; when
+  it is missing (a service or agent started outside `distrobox enter`), the tool asks the
+  host through `distrobox-host-exec` and caches the answer.
+- `XDG_CONFIG_HOME` - on the host, used for Tern's config dir when `TERN_CONFIG_DIR` is
+  unset; inside a container it is the container's and is ignored for host Tern config. For
+  the container's state root it is always honored.
 - `XDG_RUNTIME_DIR` - root of the per-container daemon socket dir.
 
 ## Error behavior worth knowing
@@ -184,6 +207,10 @@ systemctl errors are reported to stderr but do not abort the rest of the removal
   is a distrobox container.
 - No Tern: `no tern inside "<container>": <path> is not executable there and `tern` is not
   on the container PATH; pass --tern`.
+- Unknown host home: `inside a distrobox container but the host home is unknown; set
+  DISTROBOX_HOST_HOME` (`install`, `status`, `authorize-devices`, `uninstall`).
+- Unit loaded from elsewhere: `unit <unit> resolves to "<path>", not "<path>"; refusing to
+  manage another unit`. Systemd's `FragmentPath` must equal the generated unit path.
 - Port busy: `UDP <address> is in use; pass another --port`.
 - Port scan exhausted: `no free UDP port in 8377..8576`.
 - Host key output missing fingerprint: `tern remote host-key: unexpected output "<out>"`.
